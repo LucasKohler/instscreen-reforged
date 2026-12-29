@@ -184,10 +184,18 @@ pub(super) fn paint_tactical_grid(painter: &egui::Painter, rect: Rect) {
 
 /// Gradient stops `(radius fraction, alpha)` of the ambient light, from the design's CSS.
 const AMBIENT_STOPS: [(f32, f32); 3] = [(0.0, 0.10), (0.34, 0.03), (0.66, 0.0)];
+/// Tela 03's approved light: 11% at the center, 3% at 36%, gone at 68%.
+pub(super) const AMBIENT_STOPS_VIVO: [(f32, f32); 3] = [(0.0, 0.11), (0.36, 0.03), (0.68, 0.0)];
 
 /// Radial gradient as one small mesh (the GPU interpolates between the stops): no visible rings
 /// and each pixel is painted once, unlike stacked translucent circles.
-fn ambient_pool_mesh(center: Pos2, extent: f32, color: Color32, intensity: f32) -> egui::Mesh {
+fn ambient_pool_mesh_stops(
+    center: Pos2,
+    extent: f32,
+    color: Color32,
+    intensity: f32,
+    stops: &[(f32, f32)],
+) -> egui::Mesh {
     const SEGMENTS: u32 = 64;
     let mut mesh = egui::Mesh::default();
     let tint = |alpha: f32| {
@@ -196,8 +204,8 @@ fn ambient_pool_mesh(center: Pos2, extent: f32, color: Color32, intensity: f32) 
             ((alpha * intensity).clamp(0.0, 1.0) * 255.0).round() as u8,
         )
     };
-    mesh.colored_vertex(center, tint(AMBIENT_STOPS[0].1));
-    for (frac, alpha) in &AMBIENT_STOPS[1..] {
+    mesh.colored_vertex(center, tint(stops[0].1));
+    for (frac, alpha) in &stops[1..] {
         for i in 0..SEGMENTS {
             let a = i as f32 / SEGMENTS as f32 * std::f32::consts::TAU;
             mesh.colored_vertex(center + Vec2::angled(a) * extent * *frac, tint(*alpha));
@@ -212,6 +220,10 @@ fn ambient_pool_mesh(center: Pos2, extent: f32, color: Color32, intensity: f32) 
         mesh.add_triangle(b, c, d);
     }
     mesh
+}
+
+fn ambient_pool_mesh(center: Pos2, extent: f32, color: Color32, intensity: f32) -> egui::Mesh {
+    ambient_pool_mesh_stops(center, extent, color, intensity, &AMBIENT_STOPS)
 }
 
 /// Ambient light pool: 10% at the center, 3% at 34% of the longest side, gone at 66%.
@@ -230,6 +242,28 @@ pub(super) fn paint_ambient_pool(
     painter
         .with_clip_rect(rect)
         .add(ambient_pool_mesh(center, extent, color, intensity));
+}
+
+/// Tela 03 background light: 11% at 36%/42%, 3% at 36% of the extent, gone at 68%.
+pub(super) fn paint_ambient_pool_vivo(
+    painter: &egui::Painter,
+    rect: Rect,
+    center_norm: Vec2,
+    color: Color32,
+    intensity: f32,
+) {
+    let extent = rect.width().max(rect.height());
+    if extent <= 0.0 || intensity <= 0.0 {
+        return;
+    }
+    let center = rect.min + vec2(rect.width() * center_norm.x, rect.height() * center_norm.y);
+    painter.with_clip_rect(rect).add(ambient_pool_mesh_stops(
+        center,
+        extent,
+        color,
+        intensity,
+        &AMBIENT_STOPS_VIVO,
+    ));
 }
 
 fn hud_bracket_segments(rect: Rect, arm_len: f32) -> Vec<[Pos2; 2]> {
@@ -1063,7 +1097,10 @@ pub(super) fn chamfer_progress_bar(ui: &mut egui::Ui, progress: f32, accent: Col
     ui.painter().add(Shape::Vec(shapes));
 }
 
-pub(super) const HUD_TELEMETRY_HEIGHT: f32 = 84.0;
+pub(super) const HUD_TELEMETRY_HEIGHT: f32 = 90.0;
+pub(super) const LIVE_TELEMETRY_GAP: f32 = 16.0;
+pub(super) const LIVE_VIEWER_ROW_HEIGHT: f32 = 70.0;
+pub(super) const LIVE_SIGNAL_BAR_HEIGHTS: [f32; 4] = [6.0, 8.0, 12.0, 14.0];
 
 /// Integrated telemetry graph: sparkline, histogram bars or connection signal bars.
 #[derive(Clone, Copy, Debug)]
@@ -1126,6 +1163,184 @@ pub(super) fn paint_signal_bars(painter: &egui::Painter, rect: Rect, level: u8) 
         let fill = if i < level { color } else { s3() };
         painter.rect_filled(bar, 1.0, fill);
     }
+}
+
+/// Live TAXA/LATÊNCIA sparkline points, scaled by the series' own min and max so any
+/// variation is visible instead of flattening against a zero baseline.
+pub(super) fn live_sparkline_points(rect: Rect, series: &[f32]) -> Vec<Pos2> {
+    let vals: Vec<f32> = series.iter().copied().filter(|v| v.is_finite()).collect();
+    if vals.is_empty() {
+        return Vec::new();
+    }
+    let min = vals.iter().copied().fold(f32::INFINITY, f32::min);
+    let max = vals.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let span = max - min;
+    let inset = 0.9;
+    let usable_h = (rect.height() - inset * 2.0).max(0.0);
+    let n = vals.len();
+    vals.iter()
+        .enumerate()
+        .map(|(i, v)| {
+            let x = if n == 1 {
+                rect.center().x
+            } else {
+                rect.left() + rect.width() * i as f32 / (n - 1) as f32
+            };
+            let t = if span.abs() < 1e-6 {
+                0.5
+            } else {
+                ((v - min) / span).clamp(0.0, 1.0)
+            };
+            pos2(x, rect.bottom() - inset - t * usable_h)
+        })
+        .collect()
+}
+
+pub(super) fn paint_live_sparkline(
+    painter: &egui::Painter,
+    rect: Rect,
+    series: &[f32],
+    color: Color32,
+) {
+    let pts = live_sparkline_points(rect, series);
+    if pts.len() < 2 {
+        painter.hline(
+            rect.x_range(),
+            rect.center().y,
+            Stroke::new(1.0, with_alpha(color, 110)),
+        );
+        return;
+    }
+    painter.line(pts, Stroke::new(1.75, color));
+}
+
+/// Geometry + alpha of the four live BITRATE bars: 4 px wide, 2 px apart, 60%..100%.
+pub(super) fn live_bitrate_bars_geometry(rect: Rect, series: &[f32]) -> Vec<(Rect, f32)> {
+    let vals: Vec<f32> = series.iter().copied().filter(|v| v.is_finite()).collect();
+    if vals.is_empty() {
+        return Vec::new();
+    }
+    let recent = &vals[vals.len().saturating_sub(4)..];
+    let min = recent.iter().copied().fold(f32::INFINITY, f32::min);
+    let max = recent.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let span = max - min;
+    let bar_w = 4.0_f32.min(rect.width() / 4.0);
+    let slot = if rect.width() >= 22.0 {
+        6.0
+    } else {
+        (rect.width() / 4.0).max(1.0)
+    };
+    let mut out = Vec::new();
+    for (i, v) in recent.iter().enumerate() {
+        let t = if span.abs() < 1e-6 {
+            0.5
+        } else {
+            ((v - min) / span).clamp(0.0, 1.0)
+        };
+        let frac = 0.6 + 0.4 * t;
+        let h = (rect.height() * frac).clamp(1.0, rect.height());
+        let x = rect.left() + i as f32 * slot;
+        let bar = Rect::from_min_size(pos2(x, rect.bottom() - h), vec2(bar_w, h));
+        out.push((bar, frac));
+    }
+    out
+}
+
+pub(super) fn paint_live_bitrate_bars(
+    painter: &egui::Painter,
+    rect: Rect,
+    series: &[f32],
+    color: Color32,
+) {
+    for (bar, alpha) in live_bitrate_bars_geometry(rect, series) {
+        let fill = with_alpha(color, (alpha.clamp(0.0, 1.0) * 255.0).round() as u8);
+        painter.rect_filled(bar, 1.5, fill);
+    }
+}
+
+pub(super) fn paint_live_signal_icon(
+    painter: &egui::Painter,
+    rect: Rect,
+    level: u8,
+    color: Color32,
+) {
+    let gap = 1.0_f32;
+    let bar_w = ((rect.width() - gap * 3.0) / 4.0).max(1.0);
+    let heights = [4.0, 7.0, 10.0, rect.height()];
+    for (i, h) in heights.into_iter().enumerate() {
+        let h = h.min(rect.height());
+        let x = rect.left() + i as f32 * (bar_w + gap);
+        let bar = Rect::from_min_max(pos2(x, rect.bottom() - h), pos2(x + bar_w, rect.bottom()));
+        let fill = if i < level as usize { color } else { border() };
+        painter.rect_filled(bar, 0.5, fill);
+    }
+}
+
+/// Live telemetry card (Tela 03): 16 px padding, 48x16 min/max sparkline, 22x14 four-bar
+/// bitrate graph and the 15 px REDE signal icon.
+pub(super) fn hud_telemetry_card_vivo(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &str,
+    accent: Color32,
+    graph: TelemetryGraph<'_>,
+) -> Response {
+    let w = ui.available_width().max(120.0);
+    let (rect, response) = ui.allocate_exact_size(vec2(w, HUD_TELEMETRY_HEIGHT), Sense::hover());
+    let p = ui.painter();
+    p.rect(
+        rect,
+        CORNER_RADIUS,
+        surface(),
+        Stroke::new(BORDER_WIDTH, border()),
+        egui::StrokeKind::Inside,
+    );
+    let pad = 16.0;
+    let label_g = p.layout_no_wrap(label.to_uppercase(), FontId::new(11.0, mono()), muted_fg());
+    p.galley(
+        pos2(rect.left() + pad, rect.top() + pad),
+        label_g,
+        muted_fg(),
+    );
+    let room = (rect.width() - pad * 2.0).max(20.0);
+    let base_size = if label.eq_ignore_ascii_case("REDE") {
+        18.0
+    } else {
+        24.0
+    };
+    let mut value_g = p.layout_no_wrap(value.to_string(), FontId::new(base_size, mono()), accent);
+    if value_g.size().x > room {
+        let shrunk = (base_size * (room / value_g.size().x)).floor().max(10.0);
+        value_g = p.layout_no_wrap(value.to_string(), FontId::new(shrunk, mono()), accent);
+    }
+    let value_y = rect.bottom() - pad - value_g.size().y;
+    p.galley(pos2(rect.left() + pad, value_y), value_g, accent);
+    match graph {
+        TelemetryGraph::Sparkline(series) => {
+            let r = Rect::from_min_size(
+                pos2(rect.right() - pad - 48.0, rect.top() + pad),
+                vec2(48.0, 16.0),
+            );
+            paint_live_sparkline(p, r, series, accent);
+        }
+        TelemetryGraph::Bars(series) => {
+            let r = Rect::from_min_size(
+                pos2(rect.right() - pad - 22.0, rect.top() + pad + 1.0),
+                vec2(22.0, 14.0),
+            );
+            paint_live_bitrate_bars(p, r, series, info());
+        }
+        TelemetryGraph::Signal(level) => {
+            let r = Rect::from_min_size(
+                pos2(rect.right() - pad - 15.0, rect.top() + pad),
+                vec2(15.0, 15.0),
+            );
+            paint_live_signal_icon(p, r, level, info());
+        }
+    }
+    let info = format!("{label}: {value}");
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, info.clone()));
+    response
 }
 
 /// Glassmorphic HUD telemetry card: mono label, tabular value and integrated graph.
@@ -1683,6 +1898,172 @@ pub(crate) fn redact(link: &str) -> String {
     }
 }
 
+/// Tela 03 signal rule: 4 bars up to 60 ms, 3 up to 120 ms, 2 up to 250 ms, 1 above;
+/// loss > 1% caps at two bars and loss > 5% caps at one. 0 = disconnected.
+pub(super) fn signal_level_vivo(connected: bool, rtt: Option<u32>, loss: Option<f32>) -> u8 {
+    if !connected {
+        return 0;
+    }
+    let rtt = rtt.unwrap_or(0);
+    let loss = loss.unwrap_or(0.0);
+    let mut level = if rtt <= 60 {
+        4
+    } else if rtt <= 120 {
+        3
+    } else if rtt <= 250 {
+        2
+    } else {
+        1
+    };
+    if loss > 5.0 {
+        level = level.min(1);
+    } else if loss > 1.0 {
+        level = level.min(2);
+    }
+    level
+}
+
+/// Active bar color of the live viewer signal: quality color, or amber for 1–2 bars.
+pub(super) fn signal_color_vivo(level: u8, quality: Color32) -> Color32 {
+    if level == 0 {
+        border()
+    } else if level <= 2 {
+        warn()
+    } else {
+        quality
+    }
+}
+
+/// 22x14 live viewer signal: four 4 px bars (heights 6, 8, 12, 14) 2 px apart.
+pub(super) fn paint_signal_bars_vivo(
+    painter: &egui::Painter,
+    rect: Rect,
+    level: u8,
+    quality: Color32,
+) {
+    let active = signal_color_vivo(level, quality);
+    for (i, h) in LIVE_SIGNAL_BAR_HEIGHTS.into_iter().enumerate() {
+        let h = h * (rect.height() / 14.0);
+        let x = rect.left() + i as f32 * 6.0;
+        let bar = Rect::from_min_max(pos2(x, rect.bottom() - h), pos2(x + 4.0, rect.bottom()));
+        let fill = if i < level as usize { active } else { border() };
+        painter.rect_filled(bar, 1.5, fill);
+    }
+}
+
+#[allow(dead_code)]
+pub(super) fn signal_bars_vivo(ui: &mut egui::Ui, level: u8, quality: Color32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(22.0, 14.0), Sense::hover());
+    paint_signal_bars_vivo(ui.painter(), rect, level, quality);
+    let info = format!("Sinal: {level} de 4 barras");
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, info.clone()));
+    resp
+}
+
+/// 40x40 chamfered avatar in the viewer's quality color (15% fill, 40% border).
+pub(super) fn paint_live_avatar(painter: &egui::Painter, rect: Rect, name: &str, color: Color32) {
+    let fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 38);
+    let line = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 102);
+    chamfer_panel(
+        painter,
+        rect,
+        7.0,
+        fill,
+        Stroke::new(1.0, line),
+        false,
+        None,
+    );
+    let initials: String = name
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .take(2)
+        .collect::<String>()
+        .to_uppercase();
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        initials,
+        FontId::new(14.0, display()),
+        color,
+    );
+}
+
+/// Exact live header controls: AO VIVO 107x26 with 7 px chamfer, clock 106x38 and gear 40x40.
+pub(super) fn live_ao_vivo_badge(ui: &mut egui::Ui) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(107.0, 26.0), Sense::hover());
+    let p = ui.painter();
+    p.add(Shape::Vec(chamfer_shapes(
+        rect,
+        7.0,
+        live(),
+        Stroke::NONE,
+        Some(live()),
+        false,
+    )));
+    let g = p.layout_no_wrap("AO VIVO".into(), FontId::new(12.0, mono()), ink());
+    let dot = 8.0;
+    let gap = 8.0;
+    let content = dot + gap + g.size().x;
+    let x = rect.center().x - content * 0.5;
+    p.circle_filled(pos2(x + dot * 0.5, rect.center().y), dot * 0.5, ink());
+    p.galley(
+        pos2(x + dot + gap, rect.center().y - g.size().y * 0.5),
+        g,
+        ink(),
+    );
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, "AO VIVO"));
+    resp
+}
+
+pub(super) fn live_clock(ui: &mut egui::Ui, label: &str) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(106.0, 38.0), Sense::hover());
+    ui.painter().rect(
+        rect,
+        CORNER_RADIUS,
+        surface_2(),
+        Stroke::new(BORDER_WIDTH, border()),
+        egui::StrokeKind::Inside,
+    );
+    let g = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), FontId::new(14.0, mono()), text());
+    ui.painter()
+        .galley(rect.center() - g.size() * 0.5, g, text());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, label));
+    resp
+}
+
+pub(super) fn live_gear_button(ui: &mut egui::Ui, label: &str) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::click());
+    let hot = resp.hovered() || resp.has_focus();
+    let p = ui.painter();
+    p.rect(
+        rect,
+        CORNER_RADIUS,
+        if hot { surface_hover() } else { surface_2() },
+        Stroke::new(BORDER_WIDTH, if hot { accent() } else { border() }),
+        egui::StrokeKind::Inside,
+    );
+    p.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        I_SETTINGS,
+        FontId::new(18.0, icons()),
+        if hot { text() } else { muted_fg() },
+    );
+    if resp.has_focus() {
+        p.rect_stroke(
+            rect.expand(2.0),
+            6.0,
+            Stroke::new(2.0, accent_hi()),
+            egui::StrokeKind::Inside,
+        );
+    }
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    resp.on_hover_text(label)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 /// 0 = connecting, 1 = bad, 2 = ok, 3 = great.
 pub(super) fn signal_level(connected: bool, rtt: Option<u32>, loss: Option<f32>) -> u8 {
     let (rtt, loss) = (rtt.unwrap_or(0), loss.unwrap_or(0.0));
@@ -1788,6 +2169,7 @@ pub(super) fn action_footer_height(ctx: &egui::Context) -> f32 {
 }
 
 /// Small bordered chip with mono text ("PASSO 2/2", the live timer).
+#[allow(dead_code)]
 pub(super) fn mono_chip(ui: &mut egui::Ui, text: &str, size: f32, height: f32, color: Color32) {
     let g = ui
         .painter()
@@ -2052,6 +2434,7 @@ impl HudTone {
         }
     }
 
+    #[allow(dead_code)]
     pub(super) fn cyan_outline() -> Self {
         Self {
             fill: bg(),
@@ -3507,6 +3890,53 @@ mod tests {
         }
         assert_eq!(fills.len(), 3);
         assert!(fills.iter().all(|c| *c == ok()));
+    }
+
+    #[test]
+    fn hud_telemetry_card_vivo_signal_only_lights_active_bars() {
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        style(&ctx);
+        for level in 0..=4u8 {
+            let mut response = None;
+            let output = run_ui_with(&ctx, Vec::new(), |ui| {
+                ui.set_width(186.0);
+                response = Some(hud_telemetry_card_vivo(
+                    ui,
+                    "REDE",
+                    "P2P DIRETO",
+                    info(),
+                    TelemetryGraph::Signal(level),
+                ));
+            });
+            let resp = response.unwrap();
+            let mut bars = Vec::new();
+            for shape in rendered_shapes(&output) {
+                if let egui::Shape::Rect(r) = shape
+                    && r.rect.width() <= 4.0
+                    && r.rect.height() <= 15.1
+                    && r.rect.right() <= resp.rect.right() - 15.0
+                    && r.rect.top() >= resp.rect.top() + 15.0
+                {
+                    bars.push((r.rect, r.fill));
+                }
+            }
+            bars.sort_by(|a, b| a.0.left().total_cmp(&b.0.left()));
+            assert_eq!(bars.len(), 4, "quatro barras no nível {level}: {bars:?}");
+            for (i, (_, fill)) in bars.iter().enumerate() {
+                let expected = if i < level as usize { info() } else { border() };
+                assert_eq!(
+                    *fill,
+                    expected,
+                    "nível {level}: barra {i} deveria estar {}",
+                    if i < level as usize {
+                        "ativa em ciano"
+                    } else {
+                        "apagada em border"
+                    }
+                );
+            }
+        }
     }
 
     #[test]

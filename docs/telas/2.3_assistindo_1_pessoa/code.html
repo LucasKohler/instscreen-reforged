@@ -1,192 +1,193 @@
-<!DOCTYPE html>
-
-<html class="dark" lang="pt-BR"><head>
-<meta charset="utf-8"/>
-<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
-<title>INSTSCREEN — Assistindo</title>
-<link href="https://fonts.googleapis.com" rel="preconnect"/>
-<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
-<link href="https://fonts.googleapis.com/css2?family=Anybody:wght@700;800&amp;family=JetBrains+Mono:wght@400;500;700&amp;family=Space+Grotesk:wght@400;500;700&amp;display=swap" rel="stylesheet"/>
-<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
-<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
-<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
-<script id="tailwind-config">
-    tailwind.config = {
-      darkMode: "class",
-      theme: {
-        extend: {
-          "colors": {
-            "surface-container-high": "#1f1f27",
-            "secondary-container": "#ba005d",
-            "outline": "#76747c",
-            "background": "#0e0e14",
-            "error-container": "#b92902",
-            "on-tertiary": "#00515d",
-            "secondary-fixed-dim": "#ffadc3",
-            "on-tertiary-container": "#004752",
-            "surface-variant": "#25252e",
-            "secondary-dim": "#ff6a9d",
-            "on-primary": "#4e6700",
-            "on-error": "#450900",
-            "outline-variant": "#48474e",
-            "secondary-fixed": "#ffc1d0",
-            "inverse-surface": "#fcf8ff",
-            "on-secondary": "#470020",
-            "tertiary-fixed-dim": "#00cbe7",
-            "on-secondary-fixed-variant": "#a10050",
-            "on-primary-fixed-variant": "#506900",
-            "primary": "#f3ffcd",
-            "surface-container": "#191920",
-            "error-dim": "#d53d18",
-            "on-primary-container": "#475f00",
-            "tertiary-fixed": "#00daf7",
-            "tertiary-container": "#00daf7",
-            "on-secondary-fixed": "#6c0034",
-            "on-error-container": "#ffd2c8",
-            "surface-tint": "#f3ffcd",
-            "on-secondary-container": "#fff5f6",
-            "surface-container-lowest": "#000000",
-            "error": "#ff7351",
-            "surface-container-highest": "#25252e",
-            "surface-dim": "#0e0e14",
-            "surface-container-low": "#13131a",
-            "primary-container": "#c5fe18",
-            "inverse-on-surface": "#55545c",
-            "on-tertiary-fixed-variant": "#00515d",
-            "inverse-primary": "#4e6700",
-            "primary-dim": "#b8ef00",
-            "secondary": "#ff6a9d",
-            "on-surface": "#f3eff9",
-            "surface-bright": "#2b2b35",
-            "tertiary-dim": "#00cbe7",
-            "on-tertiary-fixed": "#003139",
-            "primary-fixed": "#c5fe18",
-            "surface": "#0e0e14",
-            "on-surface-variant": "#acaab2",
-            "tertiary": "#62e5ff",
-            "primary-fixed-dim": "#b8ef00",
-            "on-background": "#f3eff9",
-            "on-primary-fixed": "#384b00"
-          },
-          "borderRadius": {
-            "DEFAULT": "0.125rem",
-            "lg": "0.25rem",
-            "xl": "0.5rem",
-            "full": "0.75rem"
-          },
-          "spacing": {},
-          "fontFamily": {
-            "headline": [
-              "Anybody"
-            ],
-            "display": [
-              "Anybody"
-            ],
-            "body": [
-              "Space Grotesk"
-            ],
-            "label": [
-              "JetBrains Mono"
-            ]
-          },
-          "fontSize": {}
-        },
+<!DOCTYPE html><html lang="pt-BR" class="dark"><head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>instscreen — 09 Assistindo · AO VIVO</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config" data-stitch-original-src="fb6b1c7fd03256b5===../../tailwind.config.js">tailwind.config = {
+  darkMode: 'class',
+  theme: {
+    extend: {
+      colors: {
+        bg: '#0A0A10',
+        surface: '#12121C',
+        'surface-elevated': '#1A1A28',
+        'surface-hover': '#222234',
+        'border-subtle': '#2A2A3D',
+        primary: '#C6FF1A',
+        'on-primary': '#0A0A10',
+        secondary: '#FF2E88',
+        'on-secondary': '#F2F2F7',
+        tertiary: '#22E1FF',
+        'on-tertiary': '#0A0A10',
+        'on-surface': '#F2F2F7',
+        'on-surface-muted': '#8A8AA3',
+        'on-surface-subtle': '#5E5E74',
       },
+      fontFamily: {
+        headline: ['Anybody', 'sans-serif'],
+        body: ['Space Grotesk', 'sans-serif'],
+        mono: ['JetBrains Mono', 'monospace'],
+      },
+      fontSize: {
+        'display-lg': ['3.25rem', { lineHeight: '1.04', letterSpacing: '-0.02em', fontWeight: '800' }],
+        'headline-lg': ['2.25rem', { lineHeight: '1.08', letterSpacing: '-0.02em', fontWeight: '800' }],
+        'headline-md': ['1.5rem', { lineHeight: '1.15', letterSpacing: '-0.02em', fontWeight: '800' }],
+        'headline-sm': ['1.125rem', { lineHeight: '1.2', letterSpacing: '-0.01em', fontWeight: '800' }],
+        'title-lg': ['1.125rem', { lineHeight: '1.35', fontWeight: '600' }],
+        'title-md': ['0.9375rem', { lineHeight: '1.4', fontWeight: '600' }],
+        'body-lg': ['1.0625rem', { lineHeight: '1.5', fontWeight: '400' }],
+        'body-md': ['0.9375rem', { lineHeight: '1.5', fontWeight: '400' }],
+        'body-sm': ['0.8125rem', { lineHeight: '1.45', fontWeight: '400' }],
+        'label-lg': ['0.875rem', { lineHeight: '1.2', letterSpacing: '0.08em', fontWeight: '700' }],
+        'label-md': ['0.75rem', { lineHeight: '1.2', letterSpacing: '0.08em', fontWeight: '600' }],
+        'label-sm': ['0.6875rem', { lineHeight: '1.2', letterSpacing: '0.08em', fontWeight: '600' }],
+      },
+      borderRadius: {
+        none: '0px',
+        sm: '2px',
+        DEFAULT: '4px',
+        md: '4px',
+        full: '9999px',
+      },
+    },
+  },
+};
+</script>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Anybody:wght@800;900&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;family=Space+Grotesk:wght@400;500;600;700&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
+  <style>
+    .material-symbols-outlined {
+      display: inline-block;
+      width: 1em;
+      height: 1em;
+      line-height: 1 !important;
+      box-sizing: content-box;
+      overflow: hidden;
+      white-space: nowrap;
+      direction: ltr;
+      vertical-align: middle;
     }
-  </script>
-<style>
-    .chamfer {
-      clip-path: polygon(
-        10px 0,
-        100% 0,
-        100% calc(100% - 10px),
-        calc(100% - 10px) 100%,
-        0 100%,
-        0 10px
-      );
+    [hidden] { display: none !important; }
+
+    .chamfer-md {
+      clip-path: polygon(12px 0, 100% 0, 100% calc(100% - 12px), calc(100% - 12px) 100%, 0 100%, 0 12px);
     }
+
     .chamfer-sm {
-      clip-path: polygon(
-        6px 0,
-        100% 0,
-        100% calc(100% - 6px),
-        calc(100% - 6px) 100%,
-        0 100%,
-        0 6px
-      );
+      clip-path: polygon(7px 0, 100% 0, 100% calc(100% - 7px), calc(100% - 7px) 100%, 0 100%, 0 7px);
     }
-    input[type="range"].neon-slider {
-      -webkit-appearance: none;
-      appearance: none;
-      background: transparent;
-      cursor: pointer;
+
+    .glass-hud {
+      background: rgba(10, 10, 16, 0.82);
+      backdrop-filter: blur(14px);
     }
-    input[type="range"].neon-slider::-webkit-slider-runnable-track {
-      height: 4px;
-      border-radius: 2px;
-      background: #25252e;
+
+    .card-specular {
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.07);
     }
-    input[type="range"].neon-slider::-webkit-slider-thumb {
-      -webkit-appearance: none;
-      appearance: none;
-      margin-top: -5px;
-      height: 14px;
-      width: 14px;
-      background: #c5fe18;
-      border-radius: 2px;
-      box-shadow: 0 0 10px rgba(197, 254, 24, 0.5);
+
+    .glow-lime {
+      filter: drop-shadow(0 0 16px rgba(198, 255, 26, 0.34));
     }
   </style>
 </head>
-<body class="bg-background text-on-background font-body antialiased selection:bg-primary-container selection:text-on-primary-container overflow-hidden">
-<main class="relative w-screen h-screen overflow-hidden bg-surface-container-lowest">
-<!-- Edge-to-edge shared game screen -->
-<img class="absolute inset-0 w-full h-full object-cover select-none" data-alt="A high-action first-person shooter video game scene in full screen, featuring a futuristic neon-lit cyberpunk arena with glowing cyan and magenta holographic barriers, intense muzzle flash sparks from a sleek sci-fi rifle, and dynamic motion blur. The dark metallic environment is illuminated by sharp volumetric lighting and acid lime HUD reticles, capturing a fast-paced competitive esports match in crisp 1080p60 clarity." src="https://lh3.googleusercontent.com/aida-public/AB6AXuCGt1_JO5IhUBuUAUK_2Biq-L849g117W-WZOWe2dSvIyijUUd7w9j8au3F6LmuFNws0tNf1HMlCyhkx2jFfgduo52x2e3KDSUgHz6larMf0nfJB-h_MbVuGyqwSgYHdJeR-G8aO2hBARcGSupnst0oolN3QDRnq3J-xo5nIxH5Pb1fXKYYFNaphSQFYXz8EmzM2SpNiNamiKejss1gPiOcndKGTcl-nO99KCZbrHoKH2CqyCjpUN-kV__FWtY7PpU"/>
-<!-- Top-left floating chip -->
-<div class="absolute top-5 left-5 z-20 flex items-center gap-2 px-3.5 py-2 bg-background/70 backdrop-blur-md border border-outline-variant chamfer-sm">
-<span class="w-2.5 h-2.5 rounded-full bg-secondary-container shadow-[0_0_10px_rgba(255,46,136,0.8)] animate-pulse"></span>
-<span class="font-label text-xs font-bold tracking-wider uppercase text-on-surface">● AO VIVO · LUCAS</span>
-</div>
-<!-- Top-right floating mono HUD -->
-<div class="absolute top-5 right-5 z-20 px-3.5 py-2 bg-background/70 backdrop-blur-md border border-outline-variant chamfer-sm">
-<span class="font-label text-xs font-medium tracking-wider text-tertiary-fixed">1080p60 · 112 ms</span>
-</div>
-<!-- Right-side inset card: ESTADO: RECONECTANDO -->
-<aside class="absolute right-5 top-1/2 -translate-y-1/2 z-20 w-64 bg-background/80 backdrop-blur-md border border-outline-variant p-3 chamfer">
-<div class="flex items-center justify-between mb-2">
-<span class="font-label text-[11px] font-bold tracking-wider uppercase text-tertiary-fixed">ESTADO: RECONECTANDO</span>
-</div>
-<div class="relative w-full h-32 overflow-hidden border border-outline-variant bg-surface-container-lowest mb-2.5">
-<img class="w-full h-full object-cover opacity-35" data-alt="A dimmed miniature preview of a futuristic first-person shooter arena with neon cyan and magenta lights, dark metallic corridors, and subtle scanline texture, rendered in a dark cyberpunk aesthetic." src="https://lh3.googleusercontent.com/aida-public/AB6AXuBV1Bk75S7KSSBFHdeHoLZ3gO1XY8Z6YddWdvbTgf4V6bRrW09UNoKrFKxfgualLiGDGg4QHR3KVZzdjEew6pzB5X1sWd-8OzE-bb-zUy3wiZFkpV9punzZTEbnZTYvL74o-hJuud1rCTCGy11gwn-i8ReKzkZYZH-7XQ1BkPXilBaGc-D0vA0AmYvVKUZqT2FliUQazR8Xix0lsY5koXFQOBQ9xU3x2KSKVtw7zwWoQuB7XOMLC-2hkUB9Up19YoE"/>
-<div class="absolute inset-0 flex items-center justify-center bg-background/40">
-<div class="w-7 h-7 rounded-full border-2 border-tertiary-fixed/25 border-t-tertiary-fixed animate-spin"></div>
-</div>
-</div>
-<p class="font-label text-[11px] leading-snug text-on-surface-variant">
-        RECONECTANDO… tentando de novo sozinho
-      </p>
-</aside>
-<!-- Bottom center floating control bar -->
-<div class="absolute bottom-6 left-1/2 -translate-x-1/2 z-20 flex flex-col items-center gap-2">
-<div class="flex items-center gap-4 px-5 py-3 bg-background/70 backdrop-blur-md border border-outline-variant chamfer shadow-[0_0_24px_rgba(0,0,0,0.6)]">
-<!-- Volume slider -->
-<div class="flex items-center gap-2.5 pr-2 border-r border-outline-variant">
-<span class="material-symbols-outlined text-on-surface-variant text-xl">volume_up</span>
-<input aria-label="Volume" class="neon-slider w-24" max="100" min="0" type="range" value="80"/>
-</div>
-<!-- TELA CHEIA button -->
-<button class="flex items-center gap-2 px-4 py-2 bg-primary-container text-on-primary-container font-label text-xs font-bold tracking-wider uppercase chamfer-sm shadow-[0_0_16px_rgba(197,254,24,0.35)] hover:bg-primary-dim transition-colors active:scale-95" type="button">
-<span class="material-symbols-outlined text-base">fullscreen</span>
-<span>TELA CHEIA</span>
-</button>
-<!-- SAIR button -->
-<button class="px-4 py-2 bg-transparent border border-secondary-container text-secondary font-label text-xs font-bold tracking-wider uppercase chamfer-sm hover:bg-secondary-container/20 transition-colors active:scale-95" type="button">
-          SAIR
+<body class="bg-bg text-on-surface font-body antialiased selection:bg-primary selection:text-on-primary">
+  <div class="min-h-screen w-full relative overflow-hidden bg-bg flex flex-col justify-between">
+    <!-- Full-bleed 16:9 Live Gameplay -->
+    <img src="screen.png#foto-embutida-removida" alt="Gameplay FPS cyberpunk ao vivo em 1080p60" class="absolute inset-0 w-full h-full object-cover" data-stitch-original-src="2e87e2b05247245a===../../images/gameplay_cyberpunk_fps.jpg">
+
+    <!-- Subtle top/bottom edge gradients for HUD legibility -->
+    <div class="pointer-events-none absolute inset-x-0 top-0 h-28 bg-gradient-to-b from-bg/75 to-transparent"></div>
+    <div class="pointer-events-none absolute inset-x-0 bottom-0 h-36 bg-gradient-to-t from-bg/85 to-transparent"></div>
+
+    <!-- Top Edge Overlays -->
+    <header class="relative z-10 w-full px-7 py-6 flex items-start justify-between">
+      <!-- Topo Esquerdo: AO VIVO · LUCAS -->
+      <div class="glass-hud border border-secondary/70 px-4 py-2 chamfer-sm flex items-center gap-2.5">
+        <span class="w-2 h-2 rounded-full bg-secondary animate-pulse inline-block"></span>
+        <span data-design-text-token="label-md" class="font-mono text-label-md uppercase text-on-surface">
+          AO VIVO · LUCAS
+        </span>
+      </div>
+
+      <!-- Topo Direito: 1080P60 · 42 ms + Card Discreto Reconectando -->
+      <div class="flex flex-col items-end gap-3">
+        <div class="glass-hud border border-primary/50 px-4 py-2 chamfer-sm flex items-center gap-3">
+          <span data-design-text-token="label-md" class="font-mono text-label-md uppercase text-primary tabular-nums">
+            1080P60 · 42 ms
+          </span>
+          <div class="flex items-end gap-0.5 h-3.5" aria-label="Sinal excelente">
+            <span class="w-1 h-1.5 bg-primary rounded-sm"></span>
+            <span class="w-1 h-2 bg-primary rounded-sm"></span>
+            <span class="w-1 h-3 bg-primary rounded-sm"></span>
+            <span class="w-1 h-3.5 bg-primary rounded-sm"></span>
+          </div>
+        </div>
+
+        <!-- Estado de recuperação discreto -->
+        <div class="glass-hud border border-tertiary/60 px-4 py-2.5 chamfer-sm flex items-center gap-3 card-specular">
+          <span class="w-3.5 h-3.5 rounded-full border-2 border-tertiary border-t-transparent animate-spin inline-block shrink-0"></span>
+          <div class="flex flex-col">
+            <span data-design-text-token="label-sm" class="font-mono text-label-sm uppercase text-tertiary">
+              ESTADO: RECONECTANDO
+            </span>
+            <span data-design-text-token="body-sm" class="font-body text-body-sm text-on-surface">
+              tentando de novo sozinho
+            </span>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <!-- Dock Flutuante Inferior Centralizado -->
+    <div class="relative z-10 w-full px-7 pb-6 flex flex-col items-center gap-2.5">
+      <div class="glass-hud border border-border-subtle chamfer-md px-5 py-3 card-specular flex items-center gap-4">
+        <!-- Volume Slider Neon Lima -->
+        <div class="flex items-center gap-3 pr-2">
+          <span class="material-symbols-outlined text-title-lg text-primary" style="font-variation-settings: &#39;FILL&#39; 1;">volume_up</span>
+          <div class="w-28 h-2 bg-surface-elevated rounded-full relative flex items-center">
+            <div class="w-4/5 h-full bg-primary rounded-full"></div>
+            <span class="w-3.5 h-3.5 rounded-full bg-primary border-2 border-bg absolute right-4"></span>
+          </div>
+          <span data-design-text-token="label-sm" class="font-mono text-label-sm text-on-surface tabular-nums">80%</span>
+        </div>
+
+        <span class="w-px h-6 bg-border-subtle"></span>
+
+        <!-- Som e Qualidade -->
+        <button type="button" class="px-3.5 py-2 bg-surface-elevated/90 hover:bg-surface-hover border border-border-subtle rounded flex items-center gap-2 text-on-surface transition-colors">
+          <span class="material-symbols-outlined text-title-md text-tertiary">tune</span>
+          <span data-design-text-token="label-sm" class="font-mono text-label-sm uppercase">
+            SOM E QUALIDADE
+          </span>
         </button>
-</div>
-<span class="font-label text-[10px] tracking-wider uppercase text-on-surface-variant/80">
+
+        <!-- CTA Principal Lima: TELA CHEIA -->
+        <div class="glow-lime">
+          <button type="button" class="px-5 py-2.5 bg-primary hover:bg-primary/95 text-on-primary chamfer-sm flex items-center gap-2 transition-transform active:scale-95">
+            <span class="material-symbols-outlined text-title-md">fullscreen</span>
+            <span data-design-text-token="label-md" class="font-headline text-label-md uppercase">
+              TELA CHEIA
+            </span>
+          </button>
+        </div>
+
+        <!-- Botão Secundário Magenta Outline: SAIR -->
+        <button type="button" class="px-4 py-2 bg-bg/80 hover:bg-secondary/15 border border-secondary text-secondary chamfer-sm flex items-center gap-2 transition-colors">
+          <span class="material-symbols-outlined text-title-md">logout</span>
+          <span data-design-text-token="label-md" class="font-mono text-label-md uppercase">
+            SAIR
+          </span>
+        </button>
+      </div>
+
+      <span data-design-text-token="label-sm" class="font-mono text-label-sm uppercase text-on-surface px-3 py-0.5 rounded glass-hud">
         some em 3 s
       </span>
-</div>
-</main>
+    </div>
+  </div>
+
+
 </body></html>

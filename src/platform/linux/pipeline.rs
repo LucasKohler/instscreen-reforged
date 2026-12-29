@@ -868,6 +868,11 @@ impl VideoPipeline {
         self.capture.closed.load(Relaxed)
     }
 
+    /// Always `None` here: the Linux webcam opens inside `start`, which returns the failure.
+    pub fn open_error(&self) -> Option<String> {
+        None
+    }
+
     pub fn dropped(&self) -> u64 {
         self.encoders.iter().map(|e| e.dropped.load(Relaxed)).sum()
     }

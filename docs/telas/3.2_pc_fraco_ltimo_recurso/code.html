@@ -1,185 +1,169 @@
-<!DOCTYPE html>
-
-<html class="dark" lang="pt-BR"><head>
-<meta charset="utf-8"/>
-<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
-<title>INSTSCREEN — Assistindo</title>
-<link href="https://fonts.googleapis.com" rel="preconnect"/>
-<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
-<link href="https://fonts.googleapis.com/css2?family=Anybody:wght@700;800;900&amp;family=JetBrains+Mono:wght@500;700&amp;family=Space+Grotesk:wght@400;500;600;700&amp;display=swap" rel="stylesheet"/>
-<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
-<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
-<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
-<script id="tailwind-config">
-    tailwind.config = {
-      darkMode: "class",
-      theme: {
-        extend: {
-          "colors": {
-            "surface-dim": "#0e0e14",
-            "on-tertiary-container": "#004752",
-            "surface-container-lowest": "#000000",
-            "surface-container": "#191920",
-            "surface-container-highest": "#25252e",
-            "tertiary": "#62e5ff",
-            "tertiary-dim": "#00cbe7",
-            "on-tertiary-fixed": "#003139",
-            "surface-container-low": "#13131a",
-            "on-surface-variant": "#acaab2",
-            "secondary-dim": "#ff6a9d",
-            "on-primary-fixed-variant": "#506900",
-            "secondary-fixed-dim": "#ffadc3",
-            "error": "#ff7351",
-            "error-container": "#b92902",
-            "surface-container-high": "#1f1f27",
-            "outline-variant": "#48474e",
-            "on-tertiary-fixed-variant": "#00515d",
-            "on-secondary": "#470020",
-            "tertiary-container": "#00daf7",
-            "tertiary-fixed-dim": "#00cbe7",
-            "background": "#0e0e14",
-            "on-tertiary": "#00515d",
-            "surface": "#0e0e14",
-            "secondary-fixed": "#ffc1d0",
-            "surface-variant": "#25252e",
-            "primary-container": "#c5fe18",
-            "on-primary-fixed": "#384b00",
-            "primary-dim": "#b8ef00",
-            "on-secondary-fixed-variant": "#a10050",
-            "on-error": "#450900",
-            "inverse-primary": "#4e6700",
-            "on-surface": "#f3eff9",
-            "primary-fixed": "#c5fe18",
-            "on-primary-container": "#475f00",
-            "primary-fixed-dim": "#b8ef00",
-            "inverse-surface": "#fcf8ff",
-            "secondary-container": "#ba005d",
-            "tertiary-fixed": "#00daf7",
-            "on-secondary-container": "#fff5f6",
-            "surface-bright": "#2b2b35",
-            "on-primary": "#4e6700",
-            "error-dim": "#d53d18",
-            "outline": "#76747c",
-            "on-secondary-fixed": "#6c0034",
-            "on-background": "#f3eff9",
-            "on-error-container": "#ffd2c8",
-            "inverse-on-surface": "#55545c",
-            "primary": "#f3ffcd",
-            "surface-tint": "#f3ffcd",
-            "secondary": "#ff6a9d"
-          },
-          "borderRadius": {
-            "DEFAULT": "0.125rem",
-            "lg": "0.25rem",
-            "xl": "0.5rem",
-            "full": "0.75rem"
-          },
-          "spacing": {},
-          "fontFamily": {
-            "headline": [
-              "Anybody"
-            ],
-            "display": [
-              "Anybody"
-            ],
-            "body": [
-              "Space Grotesk"
-            ],
-            "label": [
-              "JetBrains Mono"
-            ]
-          },
-          "fontSize": {}
-        },
+<!DOCTYPE html><html lang="pt-BR" class="dark"><head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>instscreen — 08 Assistindo · Aviso de PC fraco</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config" data-stitch-original-src="fb6b1c7fd03256b5===../../tailwind.config.js">tailwind.config = {
+  darkMode: 'class',
+  theme: {
+    extend: {
+      colors: {
+        bg: '#0A0A10',
+        surface: '#12121C',
+        'surface-elevated': '#1A1A28',
+        'surface-hover': '#222234',
+        'border-subtle': '#2A2A3D',
+        primary: '#C6FF1A',
+        'on-primary': '#0A0A10',
+        secondary: '#FF2E88',
+        'on-secondary': '#F2F2F7',
+        tertiary: '#22E1FF',
+        'on-tertiary': '#0A0A10',
+        'on-surface': '#F2F2F7',
+        'on-surface-muted': '#8A8AA3',
+        'on-surface-subtle': '#5E5E74',
       },
+      fontFamily: {
+        headline: ['Anybody', 'sans-serif'],
+        body: ['Space Grotesk', 'sans-serif'],
+        mono: ['JetBrains Mono', 'monospace'],
+      },
+      fontSize: {
+        'display-lg': ['3.25rem', { lineHeight: '1.04', letterSpacing: '-0.02em', fontWeight: '800' }],
+        'headline-lg': ['2.25rem', { lineHeight: '1.08', letterSpacing: '-0.02em', fontWeight: '800' }],
+        'headline-md': ['1.5rem', { lineHeight: '1.15', letterSpacing: '-0.02em', fontWeight: '800' }],
+        'headline-sm': ['1.125rem', { lineHeight: '1.2', letterSpacing: '-0.01em', fontWeight: '800' }],
+        'title-lg': ['1.125rem', { lineHeight: '1.35', fontWeight: '600' }],
+        'title-md': ['0.9375rem', { lineHeight: '1.4', fontWeight: '600' }],
+        'body-lg': ['1.0625rem', { lineHeight: '1.5', fontWeight: '400' }],
+        'body-md': ['0.9375rem', { lineHeight: '1.5', fontWeight: '400' }],
+        'body-sm': ['0.8125rem', { lineHeight: '1.45', fontWeight: '400' }],
+        'label-lg': ['0.875rem', { lineHeight: '1.2', letterSpacing: '0.08em', fontWeight: '700' }],
+        'label-md': ['0.75rem', { lineHeight: '1.2', letterSpacing: '0.08em', fontWeight: '600' }],
+        'label-sm': ['0.6875rem', { lineHeight: '1.2', letterSpacing: '0.08em', fontWeight: '600' }],
+      },
+      borderRadius: {
+        none: '0px',
+        sm: '2px',
+        DEFAULT: '4px',
+        md: '4px',
+        full: '9999px',
+      },
+    },
+  },
+};
+</script>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Anybody:wght@800;900&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;family=Space+Grotesk:wght@400;500;600;700&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
+  <style>
+    .material-symbols-outlined {
+      display: inline-block;
+      width: 1em;
+      height: 1em;
+      line-height: 1 !important;
+      box-sizing: content-box;
+      overflow: hidden;
+      white-space: nowrap;
+      direction: ltr;
+      vertical-align: middle;
     }
-  </script>
-<style>
-    .chamfer-card {
-      clip-path: polygon(
-        10px 0,
-        100% 0,
-        100% calc(100% - 10px),
-        calc(100% - 10px) 100%,
-        0 100%,
-        0 10px
-      );
+    [hidden] { display: none !important; }
+
+    .chamfer-md {
+      clip-path: polygon(12px 0, 100% 0, 100% calc(100% - 12px), calc(100% - 12px) 100%, 0 100%, 0 12px);
     }
-    .chamfer-chip {
-      clip-path: polygon(
-        6px 0,
-        100% 0,
-        100% calc(100% - 6px),
-        calc(100% - 6px) 100%,
-        0 100%,
-        0 6px
-      );
+
+    .chamfer-sm {
+      clip-path: polygon(7px 0, 100% 0, 100% calc(100% - 7px), calc(100% - 7px) 100%, 0 100%, 0 7px);
     }
-    @keyframes countdown {
-      from { width: 100%; }
-      to { width: 0%; }
+
+    .glass-hud {
+      background: rgba(10, 10, 16, 0.82);
+      backdrop-filter: blur(14px);
     }
-    .toast-countdown {
-      animation: countdown 8s linear forwards;
+
+    .card-specular {
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+    }
+
+    .glow-cyan-subtle {
+      box-shadow: 0 0 24px rgba(34, 225, 255, 0.2);
     }
   </style>
 </head>
-<body class="bg-surface-dim text-on-surface font-body antialiased overflow-hidden select-none w-screen h-screen relative">
-<main class="relative w-full h-full overflow-hidden">
-<img class="w-full h-full object-cover object-center" data-alt="First-person shooter cyber-arena video game screenshot in ultra-wide perspective, featuring a futuristic neon-lit sci-fi combat arena with glowing cyan and hot magenta energy barriers, sleek metallic walkways, and holographic target markers. A high-tech tactical rifle is held in the foreground with subtle acid lime ammo HUD readouts. Dramatic volumetric lighting, crisp dark shadows, fast-paced arcade esports atmosphere." src="https://lh3.googleusercontent.com/aida-public/AB6AXuDn37KdDQ5hgLupo97XE7Jv74Xz0kMdU_mzJNvslUsE98apTDXvZyMnmZ_Prf6-IrSo0_X-3_4BvpWTNuEw3NAyW097L0sHJ9TfqqejPkLlfzOgIzX3ApYJwkXJXZU6ZpX7A3WRMsPoooCR3OhUMISSCnY8oMGghi-C4xkhr6P2NUd21i8QMheW07sv-8C_AZurjCjLIZI4m2qAf6c5QlVb7NjXz6jvIzl8P1yvpTvlbk1DZ_UDUgux0mcI7FNpFQ8"/>
-<div class="absolute inset-0 bg-gradient-to-b from-surface-dim/55 via-transparent to-surface-dim/30 pointer-events-none"></div>
-<div class="absolute top-4 left-5 z-20 flex items-center gap-2.5 px-3.5 py-2 bg-surface-dim/85 backdrop-blur-md border border-secondary/70 chamfer-chip shadow-[0_0_16px_rgba(255,106,157,0.28)]">
-<span class="w-2.5 h-2.5 rounded-full bg-secondary animate-pulse shadow-[0_0_10px_rgba(255,106,157,0.9)]"></span>
-<span class="font-label text-xs font-bold tracking-wider uppercase text-on-surface">
-        AO VIVO <span class="text-secondary mx-1">·</span> LUCAS
-      </span>
-</div>
-<div class="absolute top-4 right-5 z-20 flex items-center gap-2 px-3.5 py-2 bg-surface-dim/85 backdrop-blur-md border border-tertiary/50 chamfer-chip shadow-[0_0_14px_rgba(98,229,255,0.2)]">
-<span class="font-label text-xs font-bold tracking-wider uppercase text-tertiary">
-        720p30 <span class="text-outline-variant mx-1">·</span> 98 ms
-      </span>
-</div>
-<div class="absolute top-4 left-1/2 -translate-x-1/2 z-30 w-full max-w-[460px] px-4" id="low-pc-toast">
-<div class="relative bg-surface-dim/85 backdrop-blur-md border border-tertiary/80 chamfer-card shadow-[0_0_24px_rgba(98,229,255,0.25)] overflow-hidden">
-<div class="flex items-start gap-3.5 px-4 pt-3.5 pb-4">
-<div class="mt-0.5 flex-shrink-0 w-9 h-9 flex items-center justify-center bg-tertiary/15 border border-tertiary/50 chamfer-chip shadow-[0_0_14px_rgba(98,229,255,0.4)]">
-<span class="material-symbols-outlined text-tertiary text-[20px]" data-icon="speed" style="font-variation-settings: 'FILL' 1;">speed</span>
-</div>
-<div class="flex-1 min-w-0">
-<div class="flex items-center justify-between gap-2">
-<h2 class="font-label text-xs font-bold tracking-widest uppercase text-tertiary">
+<body class="bg-bg text-on-surface font-body antialiased selection:bg-primary selection:text-on-primary">
+  <!-- Full-bleed live gameplay viewport -->
+  <div class="min-h-screen w-full relative overflow-hidden bg-bg flex flex-col justify-between">
+    <!-- Fullscreen Gameplay Stream -->
+    <img src="screen.png#foto-embutida-removida" alt="Transmissão ao vivo de gameplay FPS cyberpunk" class="absolute inset-0 w-full h-full object-cover" data-stitch-original-src="2e87e2b05247245a===../../images/gameplay_cyberpunk_fps.jpg">
+
+    <!-- Subtle edge vignette for HUD legibility without dimming center -->
+    <div class="pointer-events-none absolute inset-x-0 top-0 h-28 bg-gradient-to-b from-bg/70 to-transparent"></div>
+    <div class="pointer-events-none absolute inset-x-0 bottom-0 h-40 bg-gradient-to-t from-bg/75 to-transparent"></div>
+
+    <!-- Top Edge Glassmorphic HUD Pills -->
+    <header class="relative z-10 w-full px-7 py-6 flex items-center justify-between">
+      <!-- Topo esquerdo: AO VIVO · LUCAS -->
+      <div class="glass-hud border border-secondary/70 px-4 py-2 chamfer-sm flex items-center gap-2.5">
+        <span class="w-2 h-2 rounded-full bg-secondary animate-pulse inline-block"></span>
+        <span data-design-text-token="label-md" class="font-mono text-label-md uppercase text-on-surface">
+          AO VIVO · LUCAS
+        </span>
+      </div>
+
+      <!-- Topo direito: 720P30 · 98 ms -->
+      <div class="glass-hud border border-tertiary/60 px-4 py-2 chamfer-sm flex items-center gap-2.5">
+        <span class="material-symbols-outlined text-title-md text-tertiary">signal_cellular_alt</span>
+        <span data-design-text-token="label-md" class="font-mono text-label-md uppercase text-tertiary tabular-nums">
+          720P30 · 98 ms
+        </span>
+      </div>
+    </header>
+
+    <!-- Bottom-Right Tactical HUD Toast / Banner -->
+    <div class="relative z-10 w-full px-7 pb-7 flex items-end justify-end">
+      <aside class="w-full max-w-md relative p-px bg-tertiary/65 chamfer-md glow-cyan-subtle">
+        <!-- HUD Corner Brackets -->
+        <span class="pointer-events-none absolute -top-0.5 -left-0.5 w-3 h-3 border-t-2 border-l-2 border-tertiary z-20"></span>
+        <span class="pointer-events-none absolute -top-0.5 -right-0.5 w-3 h-3 border-t-2 border-r-2 border-tertiary z-20"></span>
+        <span class="pointer-events-none absolute -bottom-0.5 -left-0.5 w-3 h-3 border-b-2 border-l-2 border-tertiary z-20"></span>
+        <span class="pointer-events-none absolute -bottom-0.5 -right-0.5 w-3 h-3 border-b-2 border-r-2 border-tertiary z-20"></span>
+
+        <div class="glass-hud chamfer-md p-5 card-specular flex flex-col gap-4">
+          <div class="flex items-start gap-3.5">
+            <div class="w-10 h-10 bg-tertiary/15 border border-tertiary/50 chamfer-sm flex items-center justify-center shrink-0">
+              <span class="material-symbols-outlined text-title-lg text-tertiary">speed</span>
+            </div>
+
+            <div class="flex flex-col gap-1">
+              <h2 data-design-text-token="headline-sm" class="font-headline text-headline-sm uppercase text-on-surface">
                 MODO LEVE ATIVADO
               </h2>
-</div>
-<p class="mt-1 text-sm leading-snug text-on-surface font-body">
-              Seu PC estava sofrendo, então caímos para 720p30 para não travar.
-            </p>
-<div class="mt-2.5 flex items-center gap-4">
-<button class="font-label text-xs font-bold tracking-wider uppercase text-primary-container hover:text-primary transition-colors cursor-pointer" onclick="dismissToast()" type="button">
+              <p data-design-text-token="body-sm" class="font-body text-body-sm text-on-surface text-pretty">
+                Seu PC estava sofrendo, então caímos para 720p30 para não travar.
+              </p>
+            </div>
+          </div>
+
+          <div class="flex items-center justify-end gap-3 pt-1">
+            <button type="button" class="px-4 py-2 bg-bg/80 hover:bg-surface-hover border border-border-subtle hover:border-tertiary/60 text-on-surface chamfer-sm transition-colors">
+              <span data-design-text-token="label-sm" class="font-mono text-label-sm uppercase">
+                VOLTAR PARA 1080P60
+              </span>
+            </button>
+
+            <button type="button" class="px-5 py-2 bg-primary hover:bg-primary/95 text-on-primary chamfer-sm transition-transform active:scale-95">
+              <span data-design-text-token="label-md" class="font-mono text-label-md uppercase">
                 OK
-              </button>
-<button class="font-label text-xs font-medium tracking-wider uppercase text-on-surface-variant hover:text-on-surface transition-colors cursor-pointer" onclick="dismissToast()" type="button">
-                VOLTAR PARA 1080p60
-              </button>
-</div>
-</div>
-</div>
-<div class="w-full h-[3px] bg-surface-container-highest">
-<div class="h-full bg-tertiary shadow-[0_0_8px_rgba(98,229,255,0.8)] toast-countdown"></div>
-</div>
-</div>
-</div>
-</main>
-<script>
-    function dismissToast() {
-      const toast = document.getElementById('low-pc-toast');
-      if (toast) {
-        toast.style.transition = 'opacity 180ms ease, transform 180ms ease';
-        toast.style.opacity = '0';
-        toast.style.transform = 'translate(-50%, -8px)';
-        setTimeout(() => toast.remove(), 200);
-      }
-    }
-    setTimeout(dismissToast, 8000);
-  </script>
+              </span>
+            </button>
+          </div>
+        </div>
+      </aside>
+    </div>
+  </div>
+
+
 </body></html>

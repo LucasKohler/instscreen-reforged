@@ -7,10 +7,11 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use super::watch::tests::{fresh_ctx, hot_room_costs, inert_stream, live_room, seed_stats};
-use super::{App, Intencao, RoomIntent};
+use super::{App, Intencao, RoomIntent, Sample};
 use crate::capture::Source;
 use crate::config::{AppConfig, AudioChoice, SourceChoice};
 use crate::media::encoder::Layer;
+use crate::rtc::PeerInfo;
 use crate::viewer::{Phase, TrackKind};
 
 struct Imagem {
@@ -409,8 +410,7 @@ fn telas_png_ao_vivo() {
     let mut app = app_base(&ctx);
     let broker = crate::relay::simulated_broker::SimulatedBroker::start();
     app.cfg.brokers = vec![broker.url()];
-    app.cfg.audio = AudioChoice::Off;
-    // The picture never reaches the PNG (the preview is a video callback); no viewer connects.
+    // The picture never reaches the PNG: the preview is a video callback, drawn as a gradient.
     #[cfg(target_os = "linux")]
     let fonte = crate::capture::test_source::source(320, 180);
     #[cfg(windows)]
@@ -428,9 +428,50 @@ fn telas_png_ao_vivo() {
         let mut last = app.sessions[0].last.lock().unwrap();
         last.fps_encoded = 60.0;
         last.kbps = 8200.0;
-        last.encode_p99 = 6.5;
+        last.encode_p99 = 120.0;
         last.target_kbps = 9000;
     }
+    // Same data as `docs/telas/1.3_transmitindo_ao_vivo`: 00:42:17, private room, three viewers.
+    if let Some(inicio) = Instant::now().checked_sub(Duration::from_secs(42 * 60 + 17)) {
+        app.sessions[0].started = inicio;
+    }
+    app.sessions[0].set_preview(true);
+    let hub = app.sessions[0].hub.clone();
+    hub.private
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let _espectadores = [
+        (1, "Rafa", 18, "alta"),
+        (2, "Bia", 32, "alta"),
+        (3, "Duda", 95, "baixa"),
+    ]
+    .map(|(id, nome, rtt, camada)| {
+        hub.test_add_viewer(PeerInfo {
+            id,
+            name: nome.into(),
+            connected: true,
+            route: "IPv4 direto".into(),
+            rtt_ms: Some(rtt),
+            bwe_kbps: Some(50_000),
+            layer: Some(camada.into()),
+            loss_pct: Some(0.0),
+            sent_kbps: 2_733,
+            last_rx: Some(Instant::now()),
+            ..Default::default()
+        })
+    });
+    app.hist = (0..30u8)
+        .map(|i| {
+            let t = f32::from(i) / 29.0;
+            let fase = t * std::f32::consts::TAU * 1.15 - 0.9;
+            let onda = fase.sin();
+            Sample {
+                sent_mbps: 8.15 + 0.28 * onda,
+                fps: 59.4 + 0.7 * onda,
+                p99: 120.0 + 3.0 * (fase + 0.5).sin(),
+                target_mbps: 9.0,
+            }
+        })
+        .collect();
     capturar(&ctx, &mut app, "03");
 }
 

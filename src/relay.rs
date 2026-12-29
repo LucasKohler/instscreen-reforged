@@ -2166,6 +2166,13 @@ pub(crate) struct OwnerAdmission {
     pubhex: String,
     arbiter: Mutex<TransmitterArbiter>,
     blocked_until: u64,
+    /// The previous epoch had this very owner transmitting: only this
+    /// process can hold that slot, so taking it back exceeds no cap and
+    /// does not wait out the quarantine that protects other people's.
+    own_slot: bool,
+    /// Other people's seeded grants: kept in every snapshot written
+    /// during the quarantine, so a second restart still respects them.
+    foreign_seeds: Vec<AdmissionGrantRecord>,
     persist: Option<AdmissionPersist>,
     ttl_secs: u64,
     /// In-life epoch-seconds clock (production: wall time at install
@@ -2188,7 +2195,17 @@ impl OwnerAdmission {
         let pubhex = pubkey_hex(&signer);
         let mut arbiter = TransmitterArbiter::with_ttl(&epoch, cfg.ttl_secs);
         arbiter.seed(&cfg.seeded, now);
-        // Quarantine floor from EVERY seeded grant, computed before
+        // An unproven snapshot (explicit floor) frees nobody, owner included.
+        let own_slot =
+            cfg.blocked_until <= now && cfg.seeded.iter().any(|r| r.grant.identity == pubhex);
+        let mut foreign_seeds = cfg.seeded;
+        if own_slot {
+            // The previous epoch's placeholder can never be renewed: drop it
+            // so the owner draws a fresh grant (its revision stays monotonic).
+            arbiter.entries.remove(&pubhex);
+            foreign_seeds.retain(|r| r.grant.identity != pubhex);
+        }
+        // Quarantine floor from EVERY other seeded grant, computed before
         // any `now` filter: a grant already expired by this epoch's
         // local clock can still be live for a peer whose clock lags
         // (the previous epoch's clock may also have run ahead), so
@@ -2206,14 +2223,13 @@ impl OwnerAdmission {
         // Se a última expiração semeada ainda está no futuro da
         // parede, o salto ocorrido está limitado por ela e
         // `expires_at + margem` já cobre os prazos monotônicos.
-        let restart_floor = match cfg.seeded.iter().map(|r| r.grant.expires_at).max() {
+        let restart_floor = match foreign_seeds.iter().map(|r| r.grant.expires_at).max() {
             Some(latest) if latest <= now => now
                 .saturating_add(cfg.ttl_secs)
                 .saturating_add(cfg.clock_margin_secs),
             _ => 0,
         };
-        let blocked_until = cfg
-            .seeded
+        let blocked_until = foreign_seeds
             .iter()
             .map(|r| r.grant.expires_at.saturating_add(cfg.clock_margin_secs))
             .max()
@@ -2228,6 +2244,8 @@ impl OwnerAdmission {
             pubhex,
             arbiter: Mutex::new(arbiter),
             blocked_until,
+            own_slot,
+            foreign_seeds,
             persist: cfg.persist,
             ttl_secs,
             life_clock: None,
@@ -2304,11 +2322,24 @@ impl OwnerAdmission {
         self.arbiter.lock().unwrap().occupied(now)
     }
 
-    fn persist(&self, records: &[AdmissionGrantRecord]) -> Result<()> {
-        match &self.persist {
-            Some(p) => p(records),
-            None => Ok(()),
+    /// Whether `identity` must still wait for the previous epoch's grants.
+    fn held_back(&self, identity: &str, now: u64) -> bool {
+        self.quarantined(now) && !(self.own_slot && identity == self.pubhex)
+    }
+
+    fn persist(&self, records: &[AdmissionGrantRecord], now: u64) -> Result<()> {
+        let Some(p) = &self.persist else {
+            return Ok(());
+        };
+        let mut all = records.to_vec();
+        if self.quarantined(now) {
+            for seed in &self.foreign_seeds {
+                if !all.iter().any(|r| r.grant.identity == seed.grant.identity) {
+                    all.push(seed.clone());
+                }
+            }
         }
+        p(&all)
     }
 
     pub(crate) fn request(
@@ -2318,7 +2349,7 @@ impl OwnerAdmission {
         now: u64,
     ) -> AdmissionOutcome {
         let now = self.effective_now(now);
-        if self.quarantined(now) {
+        if self.held_back(&req.identity, now) {
             return AdmissionOutcome::Pending;
         }
         let mut arbiter = self.arbiter.lock().unwrap();
@@ -2327,7 +2358,7 @@ impl OwnerAdmission {
         let decision = arbiter.request(broker, req, now);
         if matches!(decision, AdmissionDecision::Granted(_)) {
             let after = arbiter.records(now);
-            if after != before && self.persist(&after).is_err() {
+            if after != before && self.persist(&after, now).is_err() {
                 *arbiter = backup;
                 return AdmissionOutcome::Pending;
             }
@@ -2356,7 +2387,7 @@ impl OwnerAdmission {
         let decision = arbiter.request_wire(broker, req, now, window);
         if matches!(decision, AdmissionDecision::Granted(_)) {
             let after = arbiter.records(now);
-            if after != before && self.persist(&after).is_err() {
+            if after != before && self.persist(&after, now).is_err() {
                 *arbiter = backup;
                 return AdmissionOutcome::Pending;
             }
@@ -2366,7 +2397,7 @@ impl OwnerAdmission {
 
     pub(crate) fn renew(&self, grant: &AdmissionGrant, now: u64) -> AdmissionOutcome {
         let now = self.effective_now(now);
-        if self.quarantined(now) {
+        if self.held_back(&grant.identity, now) {
             return AdmissionOutcome::Pending;
         }
         let mut arbiter = self.arbiter.lock().unwrap();
@@ -2375,7 +2406,7 @@ impl OwnerAdmission {
         match arbiter.renew(grant, now) {
             Some(renewed) => {
                 let after = arbiter.records(now);
-                if after != before && self.persist(&after).is_err() {
+                if after != before && self.persist(&after, now).is_err() {
                     *arbiter = backup;
                     return AdmissionOutcome::Pending;
                 }
@@ -2393,7 +2424,7 @@ impl OwnerAdmission {
         arbiter.release_source(identity, source, now);
         let after = arbiter.records(now);
         if after != before {
-            let _ = self.persist(&after);
+            let _ = self.persist(&after, now);
         }
     }
 
@@ -2414,7 +2445,7 @@ impl OwnerAdmission {
         let released = arbiter.release_source_grant(grant, source, now);
         let after = arbiter.records(now);
         if after != before {
-            let _ = self.persist(&after);
+            let _ = self.persist(&after, now);
         }
         released
     }
@@ -2424,8 +2455,8 @@ impl OwnerAdmission {
     }
 
     /// The owner's own capture slot (identity = owner's public key). The
-    /// same quarantine and persist rules apply: issuance waits until the
-    /// previous epoch's grants have certainly expired.
+    /// same persist rules apply, and so does the quarantine unless the
+    /// owner is only taking back the slot it already held (`own_slot`).
     pub(crate) fn admit_self(
         &self,
         attempt: &str,
@@ -3591,14 +3622,22 @@ impl TransmitterClient {
     }
 }
 
+/// How long a teardown on the UI thread waits for the brokers' goodbye.
+const GOODBYE_WAIT: Duration = Duration::from_millis(500);
+
 impl Drop for TransmitterClient {
     fn drop(&mut self) {
         // The manager sees the stop flag, publishes its signed releases and
         // the offline presence, then exits; joining keeps that best-effort
         // exit inside the session teardown.
+        // Bounded: a broker write can block for 5 s and this runs on the UI
+        // thread; past the wait the manager finishes the exit on its own.
         self.shared.stop.store(true, Relaxed);
         if let Some(thread) = self.thread.lock().unwrap().take() {
-            let _ = thread.join();
+            let deadline = Instant::now() + GOODBYE_WAIT;
+            while !thread.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
         if let Some(watchdog) = self.watchdog.lock().unwrap().take() {
             let _ = watchdog.join();
@@ -5027,8 +5066,9 @@ impl Conn {
         url: &str,
         topics: &[String],
         will: Option<(&str, &[u8], bool)>,
+        cancel: &AtomicBool,
     ) -> Result<Self> {
-        Self::open_inner(url, topics, will, None)
+        Self::open_inner(url, topics, will, Some(cancel))
     }
 
     fn open_cancellable(url: &str, topics: &[String], cancel: &AtomicBool) -> Result<Self> {
@@ -5628,9 +5668,18 @@ impl Drop for Relay {
         if let Some(lease) = &self.lease {
             lease.release();
         }
-        for t in self.threads.drain(..) {
-            let _ = t.join();
+        // Only a connected route has a goodbye to publish. One still opening
+        // (up to 5 s per address with the broker unreachable) sees `stop` and
+        // ends by itself: this drop runs on the UI thread.
+        let deadline = Instant::now() + GOODBYE_WAIT;
+        for (i, t) in self.threads.drain(..).enumerate() {
+            while !t.is_finished() && self.connected.lock().unwrap()[i] && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
+        // A route still ending must not keep the session's hub alive.
+        self.set_handler(None);
     }
 }
 
@@ -5822,6 +5871,7 @@ fn host_loop(
         presence
             .enabled()
             .then_some((&will_topic, &will_payload, true)),
+        stop,
     )?;
     set_connected(true);
     let (reply_tx, reply_rx): (Sender<(String, Vec<u8>)>, Receiver<_>) = channel();
@@ -7989,6 +8039,38 @@ mod tests {
     }
 
     #[test]
+    fn dropping_a_publisher_does_not_wait_for_a_broker_that_never_answers() {
+        use simulated_broker::SimulatedBroker;
+        // O publicador é encerrado na thread da janela ("Novo link", troca de
+        // broker, sair do app): preso na abertura, segurava ~4,4 s.
+        let broker = SimulatedBroker::start();
+        broker.set_hold_handshake(true);
+        let handler: Handler = Arc::new(|_: &str| (200, String::new()));
+        let held = Arc::downgrade(&handler);
+        let relay = Relay::start(
+            RelayConfig {
+                brokers: vec![broker.url()],
+            },
+            &Room::generate(),
+            handler,
+        )
+        .expect("publicador");
+        std::thread::sleep(Duration::from_millis(200));
+        let t = Instant::now();
+        drop(relay);
+        let dropped = t.elapsed();
+        broker.set_hold_handshake(false);
+        assert!(
+            dropped < Duration::from_secs(1),
+            "o encerramento esperou o broker: {dropped:?}"
+        );
+        assert!(
+            held.upgrade().is_none(),
+            "a rota que ainda encerra não pode segurar a sessão"
+        );
+    }
+
+    #[test]
     fn live_publish_during_active_request_aborts_promptly_with_typed_retry() {
         use simulated_broker::SimulatedBroker;
         // Broker MQTT sintético em loopback: a request do espectador está
@@ -9185,6 +9267,77 @@ mod tests {
             authority.admit_self("captura", TransmitterSource::Screen, 1305),
             AdmissionDecision::Granted(_)
         ));
+    }
+
+    #[test]
+    fn crashed_owner_takes_its_own_slot_back_without_waiting() {
+        // O app do dono caiu transmitindo: a vaga dele no snapshot só pode
+        // ser dele mesmo, então ele volta na hora e a renovação funciona. As
+        // vagas dos outros continuam de quarentena, inclusive no snapshot
+        // regravado durante ela (uma segunda queda ainda as respeita).
+        let owner = new_signing_key();
+        let owner_pub = pubkey_hex(&owner);
+        let record = |identity: &str, attempt: &str| AdmissionGrantRecord {
+            grant: admission_grant(identity, attempt, "dono-epoch-antigo", 7, NOW + 50),
+            sources: vec![TransmitterSource::Screen],
+        };
+        let own = record(&owner_pub, "dono-captura");
+        let friend = record("identidade-amigo", "tent-amigo");
+        let store: Arc<Mutex<Vec<AdmissionGrantRecord>>> = Arc::new(Mutex::new(Vec::new()));
+        let start = |seeded: Vec<AdmissionGrantRecord>, blocked_until: u64, now: u64| {
+            let cfg = OwnerAdmissionConfig {
+                signer: Some(owner.clone()),
+                seeded,
+                blocked_until,
+                persist: Some(snapshot_persist(store.clone())),
+                ttl_secs: 90,
+                clock_margin_secs: 120,
+            };
+            OwnerAdmission::new(room_id_for_quarantine(), "dono-epoch-novo".into(), cfg, now)
+        };
+        let guest = admission_request("identidade-nova", "tent-nova", TransmitterSource::Screen);
+        // Sozinho na sala, com a concessão antiga ainda no prazo ou já vencida.
+        for now in [NOW, NOW + 500] {
+            let alone = start(vec![own.clone()], 0, now);
+            assert!(
+                !alone.quarantined(now),
+                "sem vaga de terceiros não há o que esperar"
+            );
+            assert!(matches!(
+                alone.admit_self("dono-captura", TransmitterSource::Screen, now),
+                AdmissionDecision::Granted(_)
+            ));
+        }
+        // Com um amigo transmitindo: o dono volta, ninguém novo entra.
+        let shared = start(vec![own.clone(), friend.clone()], 0, NOW);
+        let AdmissionDecision::Granted(grant) =
+            shared.admit_self("dono-captura", TransmitterSource::Screen, NOW)
+        else {
+            panic!("o dono retoma a própria vaga");
+        };
+        assert_eq!(grant.authority, "dono-epoch-novo");
+        assert!(grant.revision > own.grant.revision);
+        assert!(matches!(
+            shared.renew(&grant, NOW + 60),
+            AdmissionOutcome::Decision(AdmissionDecision::Granted(_))
+        ));
+        assert!(matches!(
+            shared.request(BROKER_A, &guest, NOW + 60),
+            AdmissionOutcome::Pending
+        ));
+        assert!(
+            store.lock().unwrap().contains(&friend),
+            "a vaga do amigo segue registrada mesmo vencida na parede"
+        );
+        // Snapshot sem prova (piso explícito): nem o dono passa.
+        assert_eq!(
+            start(vec![own], u64::MAX, NOW).admit_self(
+                "dono-captura",
+                TransmitterSource::Screen,
+                NOW
+            ),
+            AdmissionDecision::Waiting
+        );
     }
 
     #[test]

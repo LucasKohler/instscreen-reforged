@@ -1,258 +1,385 @@
-<!DOCTYPE html>
-
-<html class="dark" lang="pt-BR"><head>
-<meta charset="utf-8"/>
-<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
-<title>INSTSCREEN — Transmitindo AO VIVO</title>
-<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
-<link href="https://fonts.googleapis.com" rel="preconnect"/>
-<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
-<link href="https://fonts.googleapis.com/css2?family=Anybody:wght@700;800;900&amp;family=JetBrains+Mono:wght@500;700;800&amp;family=Space+Grotesk:wght@400;500;600;700&amp;display=swap" rel="stylesheet"/>
-<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
-<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
-<script id="tailwind-config">
-    tailwind.config = {
-      darkMode: "class",
-      theme: {
-        extend: {
-          "colors": {
-            "on-error": "#450900",
-            "on-tertiary-fixed": "#003139",
-            "error-container": "#b92902",
-            "surface": "#0e0e14",
-            "on-primary": "#4e6700",
-            "outline-variant": "#48474e",
-            "outline": "#76747c",
-            "primary-container": "#c5fe18",
-            "surface-container": "#191920",
-            "surface-variant": "#25252e",
-            "surface-container-low": "#13131a",
-            "primary-dim": "#b8ef00",
-            "surface-tint": "#f3ffcd",
-            "on-error-container": "#ffd2c8",
-            "on-secondary-fixed": "#6c0034",
-            "tertiary-fixed-dim": "#00cbe7",
-            "secondary-fixed-dim": "#ffadc3",
-            "on-secondary-fixed-variant": "#a10050",
-            "inverse-surface": "#fcf8ff",
-            "background": "#0e0e14",
-            "inverse-on-surface": "#55545c",
-            "surface-dim": "#0e0e14",
-            "inverse-primary": "#4e6700",
-            "on-tertiary-fixed-variant": "#00515d",
-            "error": "#ff7351",
-            "tertiary": "#62e5ff",
-            "on-surface": "#f3eff9",
-            "secondary": "#ff6a9d",
-            "secondary-container": "#ba005d",
-            "tertiary-dim": "#00cbe7",
-            "on-primary-fixed-variant": "#506900",
-            "on-secondary-container": "#fff5f6",
-            "secondary-dim": "#ff6a9d",
-            "error-dim": "#d53d18",
-            "surface-container-high": "#1f1f27",
-            "tertiary-container": "#00daf7",
-            "surface-bright": "#2b2b35",
-            "tertiary-fixed": "#00daf7",
-            "primary-fixed": "#c5fe18",
-            "on-background": "#f3eff9",
-            "primary": "#f3ffcd",
-            "surface-container-highest": "#25252e",
-            "on-primary-fixed": "#384b00",
-            "on-tertiary": "#00515d",
-            "primary-fixed-dim": "#b8ef00",
-            "on-primary-container": "#475f00",
-            "on-secondary": "#470020",
-            "secondary-fixed": "#ffc1d0",
-            "on-tertiary-container": "#004752",
-            "on-surface-variant": "#acaab2",
-            "surface-container-lowest": "#000000"
-          },
-          "borderRadius": {
-            "DEFAULT": "0.125rem",
-            "lg": "0.25rem",
-            "xl": "0.5rem",
-            "full": "0.75rem"
-          },
-          "spacing": {},
-          "fontFamily": {
-            "headline": ["Anybody"],
-            "display": ["Anybody"],
-            "body": ["Space Grotesk"],
-            "label": ["JetBrains Mono"]
-          },
-          "fontSize": {}
-        },
+<!DOCTYPE html><html lang="pt-BR" class="dark"><head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>instscreen — 03 Transmitindo — AO VIVO</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config" data-stitch-original-src="fb6b1c7fd03256b5===../../tailwind.config.js">tailwind.config = {
+  darkMode: 'class',
+  theme: {
+    extend: {
+      colors: {
+        bg: '#0A0A10',
+        surface: '#12121C',
+        'surface-elevated': '#1A1A28',
+        'surface-hover': '#222234',
+        'border-subtle': '#2A2A3D',
+        primary: '#C6FF1A',
+        'on-primary': '#0A0A10',
+        secondary: '#FF2E88',
+        'on-secondary': '#F2F2F7',
+        tertiary: '#22E1FF',
+        'on-tertiary': '#0A0A10',
+        'on-surface': '#F2F2F7',
+        'on-surface-muted': '#8A8AA3',
+        'on-surface-subtle': '#5E5E74',
       },
+      fontFamily: {
+        headline: ['Anybody', 'sans-serif'],
+        body: ['Space Grotesk', 'sans-serif'],
+        mono: ['JetBrains Mono', 'monospace'],
+      },
+      fontSize: {
+        'display-lg': ['3.25rem', { lineHeight: '1.04', letterSpacing: '-0.02em', fontWeight: '800' }],
+        'headline-lg': ['2.25rem', { lineHeight: '1.08', letterSpacing: '-0.02em', fontWeight: '800' }],
+        'headline-md': ['1.5rem', { lineHeight: '1.15', letterSpacing: '-0.02em', fontWeight: '800' }],
+        'headline-sm': ['1.125rem', { lineHeight: '1.2', letterSpacing: '-0.01em', fontWeight: '800' }],
+        'title-lg': ['1.125rem', { lineHeight: '1.35', fontWeight: '600' }],
+        'title-md': ['0.9375rem', { lineHeight: '1.4', fontWeight: '600' }],
+        'body-lg': ['1.0625rem', { lineHeight: '1.5', fontWeight: '400' }],
+        'body-md': ['0.9375rem', { lineHeight: '1.5', fontWeight: '400' }],
+        'body-sm': ['0.8125rem', { lineHeight: '1.45', fontWeight: '400' }],
+        'label-lg': ['0.875rem', { lineHeight: '1.2', letterSpacing: '0.08em', fontWeight: '700' }],
+        'label-md': ['0.75rem', { lineHeight: '1.2', letterSpacing: '0.08em', fontWeight: '600' }],
+        'label-sm': ['0.6875rem', { lineHeight: '1.2', letterSpacing: '0.08em', fontWeight: '600' }],
+      },
+      borderRadius: {
+        none: '0px',
+        sm: '2px',
+        DEFAULT: '4px',
+        md: '4px',
+        full: '9999px',
+      },
+    },
+  },
+};
+</script>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Anybody:wght@800;900&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;family=Space+Grotesk:wght@400;500;600;700&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
+  <style>
+    .material-symbols-outlined {
+      display: inline-block;
+      width: 1em;
+      height: 1em;
+      line-height: 1 !important;
+      box-sizing: content-box;
+      overflow: hidden;
+      white-space: nowrap;
+      direction: ltr;
+      vertical-align: middle;
     }
-  </script>
-<style>
-    .hud-grid {
+    [hidden] { display: none !important; }
+
+    .tactical-grid {
       background-image:
-        linear-gradient(to right, rgba(172, 170, 178, 0.04) 1px, transparent 1px),
-        linear-gradient(to bottom, rgba(172, 170, 178, 0.04) 1px, transparent 1px);
+        linear-gradient(to right, rgba(42, 42, 61, 0.24) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(42, 42, 61, 0.24) 1px, transparent 1px);
       background-size: 32px 32px;
     }
-    .chamfer-card {
+
+    .ambient-live {
+      background: radial-gradient(circle at 36% 42%, rgba(255, 46, 136, 0.11) 0%, rgba(255, 46, 136, 0.03) 36%, transparent 68%);
+    }
+
+    .chamfer-lg {
       clip-path: polygon(14px 0, 100% 0, 100% calc(100% - 14px), calc(100% - 14px) 100%, 0 100%, 0 14px);
     }
-    .chamfer-btn {
-      clip-path: polygon(12px 0, 100% 0, 100% calc(100% - 12px), calc(100% - 12px) 100%, 0 100%, 0 12px);
+
+    .chamfer-md {
+      clip-path: polygon(10px 0, 100% 0, 100% calc(100% - 10px), calc(100% - 10px) 100%, 0 100%, 0 10px);
     }
+
+    .chamfer-sm {
+      clip-path: polygon(7px 0, 100% 0, 100% calc(100% - 7px), calc(100% - 7px) 100%, 0 100%, 0 7px);
+    }
+
+    .card-specular {
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+    }
+
+    .glass-hud {
+      background: rgba(10, 10, 16, 0.78);
+      backdrop-filter: blur(14px);
+    }
+
     .glow-magenta {
-      box-shadow: 0 0 24px rgba(186, 0, 93, 0.45);
+      filter: drop-shadow(0 0 22px rgba(255, 46, 136, 0.42));
     }
-    .glow-magenta-soft {
-      box-shadow: 0 0 16px rgba(255, 106, 157, 0.3);
+
+    .glow-magenta-subtle {
+      box-shadow: 0 0 18px rgba(255, 46, 136, 0.28);
     }
   </style>
 </head>
-<body class="bg-surface text-on-surface font-body antialiased min-h-screen flex flex-col hud-grid selection:bg-primary-container selection:text-on-primary-container">
-<!-- TopNavBar -->
-<header class="bg-surface dark:bg-surface border-b border-outline-variant dark:border-outline-variant shadow-none docked full-width top-0 z-30">
-<div class="flex justify-between items-center w-full px-6 py-3">
-<!-- Left: Wordmark -->
-<div class="flex items-center gap-3">
-<span class="font-headline text-xl font-extrabold uppercase tracking-tight text-on-surface dark:text-on-surface">INSTSCREEN</span>
-</div>
-<!-- Center/Right: Live Badge, Timer & Settings -->
-<div class="flex items-center gap-5">
-<div class="flex items-center gap-2.5 bg-secondary-container/25 border border-secondary px-3.5 py-1 rounded glow-magenta-soft">
-<span class="w-2 h-2 rounded-full bg-secondary animate-pulse"></span>
-<span class="font-label text-xs font-bold uppercase tracking-wider text-secondary">● AO VIVO</span>
-</div>
-<div class="font-label text-base font-bold tracking-wider text-on-surface tabular-nums" id="live-timer">
-          00:42:17
+<body class="bg-bg text-on-surface font-body antialiased selection:bg-secondary selection:text-on-secondary">
+  <div class="min-h-screen flex flex-col justify-between relative overflow-hidden tactical-grid">
+    <div class="pointer-events-none absolute inset-0 ambient-live"></div>
+
+    <!-- Header -->
+    <header class="relative z-10 w-full px-10 py-5 flex items-center justify-between border-b border-border-subtle/70 bg-bg/85 backdrop-blur-md">
+      <div class="flex items-center gap-3">
+        <span class="w-1.5 h-6 bg-primary inline-block"></span>
+        <span data-design-text-token="headline-sm" class="font-headline text-headline-sm uppercase tracking-wider text-on-surface">
+          INSTSCREEN
+        </span>
+      </div>
+
+      <div class="flex items-center gap-4">
+        <div class="flex items-center gap-2.5 px-4 py-1.5 bg-secondary text-on-primary chamfer-sm glow-magenta-subtle">
+          <span class="w-2 h-2 rounded-full bg-on-primary animate-pulse inline-block"></span>
+          <span data-design-text-token="label-md" class="font-mono text-label-md uppercase">
+            AO VIVO
+          </span>
         </div>
-<button aria-label="Configurações" class="text-on-surface-variant dark:text-on-surface-variant hover:text-primary-container dark:hover:text-primary-container transition-colors duration-150 active:scale-95 p-1" type="button">
-<span class="material-symbols-outlined text-xl" data-icon="settings">settings</span>
-</button>
-</div>
-</div>
-</header>
-<!-- Main Content -->
-<main class="flex-1 w-full max-w-7xl mx-auto px-6 py-6 flex flex-col justify-between gap-6">
-<div class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-<!-- Left 60% (7 cols) -->
-<section class="lg:col-span-7 flex flex-col gap-4">
-<!-- Chamfered Live Preview Frame -->
-<div class="relative p-[2px] bg-secondary chamfer-card glow-magenta-soft">
-<div class="relative bg-surface-container-lowest chamfer-card overflow-hidden aspect-video">
-<img class="w-full h-full object-cover" data-alt="A vibrant futuristic cyberpunk first-person shooter video game scene in action, featuring glowing neon acid lime and hot magenta HUD reticles, sleek sci-fi weapon in the foreground, rain-slicked dark metallic arena with electric cyan holographic billboards, intense dynamic lighting, high-contrast Neon Arena esports aesthetic." src="https://lh3.googleusercontent.com/aida-public/AB6AXuAKl0gihDMPMtD8rjniYvQnbNlf8JUVWlPlrTnfZyR8Di6W3d7I2IE7kTTc05TcrqzOWC-DIjOGjp71BYADzVzU8YSqddWBtzpv-x-QPsYq1ru_HRd9qCAjqkefIJNw37Qi9xA_L8gIvDaGtLv0mayRb1EkkFqlOKL10cXR1yZ_C5FK6ZgimA-AcvXPHUpld_BfnfsgaMpz2KHWIwzsK4dyf7I2MPu6ARtQ8oS1TmjQfYdoG0CpX4baWypAwgNoqi4"/>
-<div class="absolute top-3 left-3 bg-surface-container-lowest/85 backdrop-blur-sm border border-secondary/60 px-2.5 py-1 rounded">
-<span class="font-label text-[11px] font-bold uppercase tracking-wider text-secondary">PREVIEW AO VIVO</span>
-</div>
-</div>
-</div>
-<!-- Caption -->
-<div class="flex items-center justify-between px-1">
-<div class="flex items-center gap-2 text-on-surface-variant">
-<span class="material-symbols-outlined text-base text-tertiary" data-icon="desktop_windows">desktop_windows</span>
-<span class="font-label text-xs uppercase tracking-wider font-medium">MONITOR 1 · ÁUDIO DO PC LIGADO</span>
-</div>
-<span class="font-label text-xs uppercase tracking-wider text-primary-container">1080p60</span>
-</div>
-<!-- HUD Stat Strip -->
-<div class="grid grid-cols-2 sm:grid-cols-4 gap-3">
-<div class="bg-surface-container border border-outline-variant rounded px-4 py-3 flex flex-col gap-1">
-<span class="font-label text-[11px] uppercase tracking-wider text-on-surface-variant">TAXA</span>
-<span class="font-label text-xl font-bold text-primary-container tabular-nums">60 FPS</span>
-</div>
-<div class="bg-surface-container border border-outline-variant rounded px-4 py-3 flex flex-col gap-1">
-<span class="font-label text-[11px] uppercase tracking-wider text-on-surface-variant">BITRATE</span>
-<span class="font-label text-xl font-bold text-on-surface tabular-nums">8.2 Mbps ↑</span>
-</div>
-<div class="bg-surface-container border border-outline-variant rounded px-4 py-3 flex flex-col gap-1">
-<span class="font-label text-[11px] uppercase tracking-wider text-on-surface-variant">LATÊNCIA</span>
-<span class="font-label text-xl font-bold text-tertiary tabular-nums">~120 ms</span>
-</div>
-<div class="bg-surface-container border border-outline-variant rounded px-4 py-3 flex flex-col gap-1">
-<span class="font-label text-[11px] uppercase tracking-wider text-on-surface-variant">REDE</span>
-<span class="font-label text-xl font-bold text-tertiary">P2P DIRETO</span>
-</div>
-</div>
-</section>
-<!-- Right 40% (5 cols) -->
-<aside class="lg:col-span-5 flex flex-col gap-4">
-<div class="bg-surface-container border border-outline-variant chamfer-card p-5 flex flex-col gap-4">
-<div class="flex items-center justify-between border-b border-outline-variant pb-3">
-<h1 class="font-headline text-lg font-extrabold uppercase tracking-tight text-on-surface">ASSISTINDO (3)</h1>
-<span class="font-label text-xs uppercase tracking-wider text-tertiary">SALA PRIVADA</span>
-</div>
-<!-- Friends HUD Rows -->
-<div class="flex flex-col gap-3">
-<!-- Row 1: Rafa -->
-<div class="bg-surface-container-low border border-outline-variant/80 rounded px-3.5 py-3 flex items-center justify-between gap-3">
-<div class="flex items-center gap-3 min-w-0">
-<div class="w-9 h-9 rounded bg-primary-container/20 border border-primary-container flex items-center justify-center shrink-0">
-<span class="font-headline text-sm font-extrabold text-primary-container">R</span>
-</div>
-<span class="font-body text-base font-semibold text-on-surface truncate">Rafa</span>
-</div>
-<div class="flex items-center gap-3 shrink-0">
-<span class="font-label text-xs font-bold uppercase tracking-wider bg-primary-container text-on-primary-container px-2.5 py-0.5 rounded">1080p60</span>
-<span class="font-label text-xs font-bold text-on-surface-variant tabular-nums w-12 text-right">18 ms</span>
-</div>
-</div>
-<!-- Row 2: Bia -->
-<div class="bg-surface-container-low border border-outline-variant/80 rounded px-3.5 py-3 flex items-center justify-between gap-3">
-<div class="flex items-center gap-3 min-w-0">
-<div class="w-9 h-9 rounded bg-primary-container/20 border border-primary-container flex items-center justify-center shrink-0">
-<span class="font-headline text-sm font-extrabold text-primary-container">B</span>
-</div>
-<span class="font-body text-base font-semibold text-on-surface truncate">Bia</span>
-</div>
-<div class="flex items-center gap-3 shrink-0">
-<span class="font-label text-xs font-bold uppercase tracking-wider bg-primary-container text-on-primary-container px-2.5 py-0.5 rounded">1080p60</span>
-<span class="font-label text-xs font-bold text-on-surface-variant tabular-nums w-12 text-right">32 ms</span>
-</div>
-</div>
-<!-- Row 3: Duda -->
-<div class="bg-surface-container-low border border-outline-variant/80 rounded px-3.5 py-3 flex items-center justify-between gap-3">
-<div class="flex items-center gap-3 min-w-0">
-<div class="w-9 h-9 rounded bg-tertiary/15 border border-tertiary flex items-center justify-center shrink-0">
-<span class="font-headline text-sm font-extrabold text-tertiary">D</span>
-</div>
-<div class="flex flex-col min-w-0">
-<span class="font-body text-base font-semibold text-on-surface truncate">Duda</span>
-<span class="font-label text-[11px] text-on-surface-variant">PC mais fraco</span>
-</div>
-</div>
-<div class="flex items-center gap-3 shrink-0">
-<span class="font-label text-xs font-bold uppercase tracking-wider bg-tertiary text-on-tertiary px-2.5 py-0.5 rounded">720p30</span>
-<span class="font-label text-xs font-bold text-on-surface-variant tabular-nums w-12 text-right">95 ms</span>
-</div>
-</div>
-</div>
-<!-- Secondary Action: Copy Room Link -->
-<div class="pt-2 border-t border-outline-variant/60 flex justify-end">
-<button class="inline-flex items-center gap-2 font-label text-xs font-bold uppercase tracking-wider text-tertiary hover:text-primary-container transition-colors duration-150 active:scale-95 py-1" id="copy-link-btn" type="button">
-<span class="material-symbols-outlined text-base" data-icon="content_copy">content_copy</span>
-<span id="copy-link-text">COPIAR LINK DA SALA</span>
-</button>
-</div>
-</div>
-</aside>
-</div>
-<!-- Bottom: Primary Destructive Action -->
-<div class="flex justify-center pt-2 pb-2">
-<button class="bg-secondary-container hover:bg-secondary text-on-secondary-container font-headline text-lg font-extrabold uppercase tracking-wider px-14 py-4 chamfer-btn glow-magenta transition-all duration-150 active:scale-95 flex items-center gap-3" type="button">
-<span class="material-symbols-outlined text-2xl" data-icon="stop_circle">stop_circle</span>
-<span>PARAR</span>
-</button>
-</div>
-</main>
-<script>
-    const copyBtn = document.getElementById('copy-link-btn');
-    const copyText = document.getElementById('copy-link-text');
-    if (copyBtn && copyText) {
-      copyBtn.addEventListener('click', () => {
-        const original = copyText.textContent;
-        copyText.textContent = 'LINK COPIADO!';
-        setTimeout(() => {
-          copyText.textContent = original;
-        }, 1800);
-      });
-    }
-  </script>
+
+        <div class="px-3.5 py-1.5 rounded bg-surface-elevated border border-border-subtle">
+          <span data-design-text-token="label-lg" class="font-mono text-label-lg text-on-surface tabular-nums">
+            00:42:17
+          </span>
+        </div>
+
+        <button type="button" aria-label="Configurações" class="w-10 h-10 rounded bg-surface-elevated border border-border-subtle hover:border-primary/60 hover:bg-surface-hover flex items-center justify-center text-on-surface-muted hover:text-on-surface transition-colors card-specular">
+          <span class="material-symbols-outlined text-title-lg">settings</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Cockpit de Transmissão -->
+    <main class="relative z-10 flex-1 w-full max-w-7xl mx-auto px-10 py-6 grid grid-cols-12 gap-6 items-stretch">
+      <!-- Coluna Principal (8 cols) -->
+      <div class="col-span-8 flex flex-col gap-5">
+        <!-- Preview ao vivo 16:9 -->
+        <div class="relative p-0.5 bg-secondary/75 chamfer-md">
+          <!-- HUD Corner Brackets -->
+          <span class="pointer-events-none absolute -top-1 -left-1 w-3.5 h-3.5 border-t-2 border-l-2 border-secondary z-20"></span>
+          <span class="pointer-events-none absolute -top-1 -right-1 w-3.5 h-3.5 border-t-2 border-r-2 border-secondary z-20"></span>
+          <span class="pointer-events-none absolute -bottom-1 -left-1 w-3.5 h-3.5 border-b-2 border-l-2 border-secondary z-20"></span>
+          <span class="pointer-events-none absolute -bottom-1 -right-1 w-3.5 h-3.5 border-b-2 border-r-2 border-secondary z-20"></span>
+
+          <div class="relative aspect-video bg-bg chamfer-md overflow-hidden">
+            <img src="screen.png#foto-embutida-removida" alt="Preview ao vivo da transmissão" class="w-full h-full object-cover" data-stitch-original-src="2e87e2b05247245a===../../images/gameplay_cyberpunk_fps.jpg">
+
+            <!-- Glassmorphic Overlay Top-Left -->
+            <div class="absolute top-4 left-4 glass-hud border border-border-subtle/80 px-3.5 py-2 rounded flex items-center gap-2.5">
+              <span class="w-2 h-2 rounded-full bg-secondary inline-block"></span>
+              <span data-design-text-token="label-sm" class="font-mono text-label-sm uppercase text-on-surface">
+                PREVIEW AO VIVO
+              </span>
+            </div>
+
+            <!-- Glassmorphic Pill Bottom-Left -->
+            <div class="absolute bottom-4 left-4 glass-hud border border-border-subtle/80 px-4 py-2 rounded flex items-center gap-2.5">
+              <span class="material-symbols-outlined text-title-md text-primary">desktop_windows</span>
+              <span data-design-text-token="label-sm" class="font-mono text-label-sm uppercase text-on-surface tabular-nums">
+                MONITOR 1 · ÁUDIO DO PC LIGADO · 1080P60
+              </span>
+            </div>
+
+            <!-- Webcam PiP Chamfered Bottom-Right (above metadata bar) -->
+            <div class="absolute bottom-14 right-4 w-56 p-px bg-primary/70 chamfer-sm z-10">
+              <span class="pointer-events-none absolute -top-0.5 -left-0.5 w-2.5 h-2.5 border-t-2 border-l-2 border-tertiary z-20"></span>
+              <span class="pointer-events-none absolute -top-0.5 -right-0.5 w-2.5 h-2.5 border-t-2 border-r-2 border-tertiary z-20"></span>
+              <span class="pointer-events-none absolute -bottom-0.5 -left-0.5 w-2.5 h-2.5 border-b-2 border-l-2 border-tertiary z-20"></span>
+              <span class="pointer-events-none absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 border-b-2 border-r-2 border-tertiary z-20"></span>
+
+              <div class="relative aspect-video bg-bg chamfer-sm overflow-hidden">
+                <img src="screen.png#foto-embutida-removida" alt="Sua webcam ao vivo" class="w-full h-full object-cover -scale-x-100" data-stitch-original-src="72cd6e380ab4da77===../../images/webcam_rafa.jpg">
+                <div class="absolute inset-x-0 bottom-0 px-2.5 py-1 glass-hud border-t border-border-subtle/60 flex items-center gap-1.5">
+                  <span class="w-1.5 h-1.5 rounded-full bg-primary inline-block shrink-0"></span>
+                  <span data-design-text-token="label-sm" class="font-mono text-label-sm uppercase text-on-surface tabular-nums">
+                    VOCÊ · CAM · 1080P30
+                  </span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 4 Cards de Telemetria HUD -->
+        <div class="grid grid-cols-4 gap-4 items-stretch">
+          <!-- TAXA: 60 FPS -->
+          <div class="bg-surface border border-border-subtle rounded p-4 card-specular flex flex-col justify-between gap-3 h-full">
+            <div class="flex items-center justify-between">
+              <span data-design-text-token="label-sm" class="font-mono text-label-sm uppercase text-on-surface-muted">TAXA</span>
+              <svg class="w-12 h-4 text-primary" viewBox="0 0 48 16" fill="none">
+                <polyline points="0,12 8,10 16,11 24,5 32,7 40,4 48,4" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"></polyline>
+              </svg>
+            </div>
+            <span data-design-text-token="headline-md" class="font-mono text-headline-md text-primary tabular-nums">
+              60 FPS
+            </span>
+          </div>
+
+          <!-- BITRATE: 8.2 Mbps ↑ -->
+          <div class="bg-surface border border-border-subtle rounded p-4 card-specular flex flex-col justify-between gap-3 h-full">
+            <div class="flex items-center justify-between">
+              <span data-design-text-token="label-sm" class="font-mono text-label-sm uppercase text-on-surface-muted">BITRATE</span>
+              <div class="flex items-end gap-0.5 h-3.5">
+                <span class="w-1 h-2 bg-tertiary/60 rounded-sm"></span>
+                <span class="w-1 h-3 bg-tertiary/80 rounded-sm"></span>
+                <span class="w-1 h-3.5 bg-tertiary rounded-sm"></span>
+                <span class="w-1 h-2.5 bg-tertiary/80 rounded-sm"></span>
+              </div>
+            </div>
+            <span data-design-text-token="headline-md" class="font-mono text-headline-md text-on-surface tabular-nums">
+              8.2 Mbps ↑
+            </span>
+          </div>
+
+          <!-- LATÊNCIA: ~120 ms -->
+          <div class="bg-surface border border-border-subtle rounded p-4 card-specular flex flex-col justify-between gap-3 h-full">
+            <div class="flex items-center justify-between">
+              <span data-design-text-token="label-sm" class="font-mono text-label-sm uppercase text-on-surface-muted">LATÊNCIA</span>
+              <svg class="w-12 h-4 text-tertiary" viewBox="0 0 48 16" fill="none">
+                <polyline points="0,8 10,9 20,6 30,8 40,7 48,7" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"></polyline>
+              </svg>
+            </div>
+            <span data-design-text-token="headline-md" class="font-mono text-headline-md text-tertiary tabular-nums">
+              ~120 ms
+            </span>
+          </div>
+
+          <!-- REDE: P2P DIRETO -->
+          <div class="bg-surface border border-border-subtle rounded p-4 card-specular flex flex-col justify-between gap-3 h-full">
+            <div class="flex items-center justify-between">
+              <span data-design-text-token="label-sm" class="font-mono text-label-sm uppercase text-on-surface-muted">REDE</span>
+              <span class="material-symbols-outlined text-title-md text-tertiary">signal_cellular_alt</span>
+            </div>
+            <span data-design-text-token="headline-sm" class="font-mono text-headline-sm uppercase text-tertiary">
+              P2P DIRETO
+            </span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Coluna Direita (4 cols): Assistindo (3) -->
+      <aside class="col-span-4 bg-surface border border-border-subtle chamfer-md p-5 card-specular flex flex-col justify-between gap-5">
+        <div class="flex flex-col gap-5">
+          <div class="flex items-center justify-between gap-3 pb-4 border-b border-border-subtle">
+            <span data-design-text-token="headline-sm" class="font-headline text-headline-sm uppercase text-on-surface tabular-nums">
+              ASSISTINDO (3)
+            </span>
+            <span data-design-text-token="label-sm" class="font-mono text-label-sm uppercase px-2.5 py-1 rounded bg-surface-elevated border border-border-subtle text-on-surface-muted">
+              SALA PRIVADA
+            </span>
+          </div>
+
+          <!-- Lista de 3 espectadores -->
+          <div class="flex flex-col gap-3">
+            <!-- Rafa -->
+            <div class="p-3.5 bg-surface-elevated border border-border-subtle rounded flex items-center justify-between gap-3">
+              <div class="flex items-center gap-3">
+                <div class="w-10 h-10 bg-primary/15 border border-primary/40 chamfer-sm flex items-center justify-center shrink-0">
+                  <span data-design-text-token="label-lg" class="font-headline text-label-lg text-primary">RF</span>
+                </div>
+                <div class="flex flex-col">
+                  <span data-design-text-token="title-md" class="font-body text-title-md text-on-surface">Rafa</span>
+                  <span data-design-text-token="label-sm" class="font-mono text-label-sm text-on-surface-muted tabular-nums">18 ms</span>
+                </div>
+              </div>
+              <div class="flex items-center gap-2.5">
+                <span data-design-text-token="label-sm" class="font-mono text-label-sm uppercase px-2 py-0.5 rounded bg-primary/15 border border-primary/40 text-primary tabular-nums">
+                  1080P60
+                </span>
+                <div class="flex items-end gap-0.5 h-3.5" aria-label="Sinal excelente">
+                  <span class="w-1 h-1.5 bg-primary rounded-sm"></span>
+                  <span class="w-1 h-2 bg-primary rounded-sm"></span>
+                  <span class="w-1 h-3 bg-primary rounded-sm"></span>
+                  <span class="w-1 h-3.5 bg-primary rounded-sm"></span>
+                </div>
+              </div>
+            </div>
+
+            <!-- Bia -->
+            <div class="p-3.5 bg-surface-elevated border border-border-subtle rounded flex items-center justify-between gap-3">
+              <div class="flex items-center gap-3">
+                <div class="w-10 h-10 bg-primary/15 border border-primary/40 chamfer-sm flex items-center justify-center shrink-0">
+                  <span data-design-text-token="label-lg" class="font-headline text-label-lg text-primary">BI</span>
+                </div>
+                <div class="flex flex-col">
+                  <span data-design-text-token="title-md" class="font-body text-title-md text-on-surface">Bia</span>
+                  <span data-design-text-token="label-sm" class="font-mono text-label-sm text-on-surface-muted tabular-nums">32 ms</span>
+                </div>
+              </div>
+              <div class="flex items-center gap-2.5">
+                <span data-design-text-token="label-sm" class="font-mono text-label-sm uppercase px-2 py-0.5 rounded bg-primary/15 border border-primary/40 text-primary tabular-nums">
+                  1080P60
+                </span>
+                <div class="flex items-end gap-0.5 h-3.5" aria-label="Sinal excelente">
+                  <span class="w-1 h-1.5 bg-primary rounded-sm"></span>
+                  <span class="w-1 h-2 bg-primary rounded-sm"></span>
+                  <span class="w-1 h-3 bg-primary rounded-sm"></span>
+                  <span class="w-1 h-3.5 bg-primary rounded-sm"></span>
+                </div>
+              </div>
+            </div>
+
+            <!-- Duda -->
+            <div class="p-3.5 bg-surface-elevated border border-border-subtle rounded flex items-center justify-between gap-3">
+              <div class="flex items-center gap-3">
+                <div class="w-10 h-10 bg-tertiary/15 border border-tertiary/40 chamfer-sm flex items-center justify-center shrink-0">
+                  <span data-design-text-token="label-lg" class="font-headline text-label-lg text-tertiary">DU</span>
+                </div>
+                <div class="flex flex-col">
+                  <span data-design-text-token="title-md" class="font-body text-title-md text-on-surface">Duda</span>
+                  <span data-design-text-token="body-sm" class="font-body text-body-sm text-on-surface-muted">PC mais fraco · 95 ms</span>
+                </div>
+              </div>
+              <div class="flex items-center gap-2.5">
+                <span data-design-text-token="label-sm" class="font-mono text-label-sm uppercase px-2 py-0.5 rounded bg-tertiary/15 border border-tertiary/40 text-tertiary tabular-nums">
+                  720P30
+                </span>
+                <div class="flex items-end gap-0.5 h-3.5" aria-label="Sinal bom">
+                  <span class="w-1 h-1.5 bg-tertiary rounded-sm"></span>
+                  <span class="w-1 h-2 bg-tertiary rounded-sm"></span>
+                  <span class="w-1 h-3 bg-tertiary rounded-sm"></span>
+                  <span class="w-1 h-3.5 bg-border-subtle rounded-sm"></span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Botão Full-Width Ciano Outline -->
+        <button type="button" class="w-full py-3.5 px-4 bg-bg hover:bg-tertiary/10 border border-tertiary text-tertiary chamfer-sm flex items-center justify-center gap-2.5 transition-colors">
+          <span class="material-symbols-outlined text-title-md">content_copy</span>
+          <span data-design-text-token="label-lg" class="font-mono text-label-lg uppercase">
+            COPIAR LINK DA SALA
+          </span>
+        </button>
+      </aside>
+    </main>
+
+    <!-- Dock Inferior Centralizado -->
+    <footer class="relative z-10 w-full px-10 py-4 border-t border-border-subtle bg-surface/95 backdrop-blur-md flex items-center justify-center gap-4">
+      <button type="button" class="px-5 py-3 bg-surface-elevated hover:bg-surface-hover border border-border-subtle rounded flex items-center gap-2.5 text-on-surface transition-colors">
+        <span class="material-symbols-outlined text-title-md text-tertiary">swap_horiz</span>
+        <span data-design-text-token="label-md" class="font-mono text-label-md uppercase">TROCAR TELA</span>
+      </button>
+
+      <button type="button" class="px-5 py-3 bg-surface-elevated hover:bg-surface-hover border border-primary/50 rounded flex items-center gap-2.5 text-primary transition-colors">
+        <span class="material-symbols-outlined text-title-md" style="font-variation-settings: &#39;FILL&#39; 1;">volume_up</span>
+        <span data-design-text-token="label-md" class="font-mono text-label-md uppercase">ÁUDIO ON</span>
+      </button>
+
+      <button type="button" class="px-5 py-3 bg-surface-elevated hover:bg-surface-hover border border-primary/50 rounded flex items-center gap-2.5 text-primary transition-colors">
+        <span class="material-symbols-outlined text-title-md" style="font-variation-settings: &#39;FILL&#39; 1;">videocam</span>
+        <span data-design-text-token="label-md" class="font-mono text-label-md uppercase">WEBCAM ON</span>
+      </button>
+
+      <span class="w-px h-7 bg-border-subtle mx-2"></span>
+
+      <div class="glow-magenta">
+        <button type="button" class="px-8 py-3.5 bg-secondary hover:bg-secondary/90 text-on-primary chamfer-md flex items-center gap-3 transition-transform active:scale-95">
+          <span class="material-symbols-outlined text-title-lg" style="font-variation-settings: &#39;FILL&#39; 1;">stop</span>
+          <span data-design-text-token="label-lg" class="font-headline text-label-lg uppercase tracking-wider">
+            PARAR TRANSMISSÃO
+          </span>
+        </button>
+      </div>
+    </footer>
+  </div>
+
+
 </body></html>

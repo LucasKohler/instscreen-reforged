@@ -293,7 +293,7 @@ pub struct Capture {
         Direct3D11CaptureFramePool,
         GraphicsCaptureItem,
     )>,
-    _cam: Option<crate::webcam::Cam>,
+    cam: Option<crate::webcam::Cam>,
     interval: Arc<AtomicI64>,
     pub closed: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -313,7 +313,7 @@ impl Capture {
             let cam = crate::webcam::Cam::start(gpu, link, fps, on_frame, closed.clone())?;
             return Ok(Self {
                 wgc: None,
-                _cam: Some(cam),
+                cam: Some(cam),
                 interval,
                 closed,
             });
@@ -394,10 +394,15 @@ impl Capture {
         session.StartCapture()?;
         Ok(Self {
             wgc: Some((session, pool, item)),
-            _cam: None,
+            cam: None,
             interval,
             closed,
         })
+    }
+
+    /// Why the webcam could not be opened (the opening runs in the background).
+    pub fn open_error(&self) -> Option<String> {
+        self.cam.as_ref().and_then(|cam| cam.open_error())
     }
 
     /// Dynamically updates the capture target FPS (for adaptive congestion downgrade/recovery).

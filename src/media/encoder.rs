@@ -1,5 +1,6 @@
 //! Portable (platform-neutral) encoder types and Annex-B helpers.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -790,6 +791,22 @@ pub fn nals(data: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
     })
 }
 
+/// Drops the filler NAL units (type 12) that constant-bitrate encoders append when the picture
+/// needs fewer bits than allowed: every viewer would cost upload for bytes that carry nothing.
+/// Zero-copy when there is no filler.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn strip_filler(frame: &[u8]) -> Cow<'_, [u8]> {
+    if !nals(frame).any(|(t, _)| t == 12) {
+        return Cow::Borrowed(frame);
+    }
+    let mut out = Vec::with_capacity(frame.len());
+    for (_, nal) in nals(frame).filter(|(t, _)| *t != 12) {
+        out.extend_from_slice(&[0, 0, 0, 1]);
+        out.extend_from_slice(nal);
+    }
+    Cow::Owned(out)
+}
+
 /// True when the access unit carries an IDR slice (NAL type 5) -- unlike the
 /// generic "keyframe" flags several backends expose (MF CleanPoint, the VA
 /// DELTA_UNIT flag), an IDR is the picture a viewer can actually start
@@ -824,6 +841,25 @@ pub(crate) fn is_decodable_start(keyframe: bool, data: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn filler_is_dropped_and_pictures_are_kept() {
+        let pic = [0, 0, 0, 1, 0x65, 9, 0xff, 0x80];
+        assert!(matches!(strip_filler(&pic), Cow::Borrowed(p) if p == pic));
+        for start in [&[0, 0, 1][..], &[0, 0, 0, 1]] {
+            for n in [0, 1, 500] {
+                let mut f = [&pic[..], start, &[0x0c], &vec![0xff; n], &[0x80]].concat();
+                assert_eq!(&*strip_filler(&f), &pic);
+                f.extend_from_slice(&[0, 0]);
+                assert_eq!(&*strip_filler(&f), &pic);
+            }
+        }
+        // A filler between two slices goes away and both slices stay.
+        let s2 = [0, 0, 0, 1, 0x41, 0x9a, 0x00, 0x01];
+        let multi = [&pic[..], &[0, 0, 1, 0x0c, 0xff, 0x80], &s2[..]].concat();
+        assert_eq!(&*strip_filler(&multi), &[&pic[..], &s2[..]].concat()[..]);
+        assert_eq!(&*strip_filler(&[]), &[] as &[u8]);
+    }
+
     #[test]
     fn nal_split() {
         let d = [
